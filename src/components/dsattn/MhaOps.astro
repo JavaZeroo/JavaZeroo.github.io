@@ -1,0 +1,57 @@
+---
+/**
+ * MHA（DeepSeek-V1-7B）一层的算子图，逐帧搭起来：q/k/v 投影 → RoPE → KV cache → 各头注意力 → concat + o_proj。
+ * 维度按 config：hidden 4096，32 头 × 128 维，full RoPE（θ = 10⁴）。传 `step` 固定在某一帧。
+ */
+import OpScene from './OpScene.astro';
+import type { OpNode, OpEdge, OpFrame, OpItem } from './OpScene.astro';
+import { L1, L2, L3, W, W2, W3 } from './lanes';
+interface Props { step?: number; caption?: string }
+const { step, caption } = Astro.props;
+
+const nodes: OpNode[] = [
+  { id: 'in', x: L2, y: 10, w: W, h: 36, t: '$h_t$', s: '[4096]', kind: 'in' },
+  { id: 'qp', x: L1, y: 72, w: W, t: 'q_proj', s: '4096 → 32 × 128', kind: 'q', mono: true },
+  { id: 'kp', x: L2, y: 72, w: W, t: 'k_proj', s: '4096 → 32 × 128', kind: 'k', mono: true },
+  { id: 'vp', x: L3, y: 72, w: W, t: 'v_proj', s: '4096 → 32 × 128', kind: 'v', mono: true },
+  { id: 'rq', x: L1, y: 136, w: W, t: 'RoPE', s: '全部 128 维', kind: 'q' },
+  { id: 'rk', x: L2, y: 136, w: W, t: 'RoPE', s: '全部 128 维', kind: 'k' },
+  { id: 'cache', x: L2, y: 206, w: W2, h: 44, t: 'KV cache', s: 'K、V 各 $[t,\\ 32,\\ 128]$', kind: 'cache' },
+  { id: 'core', x: L1, y: 290, w: W3, h: 48, t: '注意力：32 个头各算各的', s: '头 $i$：$\\mathrm{softmax}(q_i K_i^{\\top} / \\sqrt{128})\\, V_i$', kind: 'core' },
+  { id: 'op', x: L2, y: 380, w: W, t: 'concat + o_proj', s: '32 × 128 → 4096', kind: 'q' },
+  { id: 'out', x: L3, y: 380, w: W, t: '输出', s: '[4096]', kind: 'in' },
+];
+const edges: OpEdge[] = [
+  { from: 'in', to: 'qp' }, { from: 'in', to: 'kp' }, { from: 'in', to: 'vp' },
+  { from: 'qp', to: 'rq' }, { from: 'kp', to: 'rk' },
+  { from: 'rk', to: 'cache', d: 'M250 176 V 204' },
+  { from: 'vp', to: 'cache', d: 'M416 112 V 204' },
+  { from: 'rq', to: 'core', d: 'M84 176 V 288', label: 'q：$[32,\\ 128]$', lx: 92, ly: 236 },
+  { from: 'cache', to: 'core', d: 'M333 250 V 288', label: '读整个 cache', lx: 341, ly: 270 },
+  { from: 'core', to: 'op', d: 'M250 338 V 378' },
+  { from: 'op', to: 'out' },
+];
+const s0 = ['in', 'qp', 'kp', 'vp'], s1 = [...s0, 'rq', 'rk'], s2 = [...s1, 'cache'], s3 = [...s2, 'core'], s4 = [...s3, 'op', 'out'];
+const acct = '每 token 每层 $2 \\times 32 \\times 128 \\times 2$ B = 16 KiB，30 层 480 KiB';
+const frames: OpFrame[] = [
+  { title: '投影出 q、k、v', caption: '当前 token 的隐藏向量 $h_t$ 分别乘三个矩阵，各得到 32 个头、每头 128 维。DeepSeek-V1-7B 直接复用 transformers 的 Llama 实现，这一代没有自研的注意力。',
+    facts: ['32 头 × 128 维'], show: s0, add: ['qp', 'kp', 'vp'], items: 1, cur: [0] },
+  { title: 'q、k 加 RoPE', caption: '位置信息用旋转位置编码（RoPE）加在 q 和 k 的全部 128 维上，$\\theta = 10^4$。v 不加。',
+    facts: ['RoPE：全部 128 维'], show: s1, add: ['rq', 'rk'], items: 2, cur: [1] },
+  { title: 'k、v 追加进 cache', caption: '新 token 的 k、v 追加到 cache 末尾，以后每一步直接读。每层的 cache 是 K、V 各 $[t, 32, 128]$。',
+    facts: ['cache：t → t + 1 条'], show: s2, add: ['cache'], items: 3, cur: [2], cache: acct },
+  { title: '每个头读自己的 K、V', caption: '32 个头各算各的：头 $i$ 的 query 只和头 $i$ 的 K、V 做注意力。所以每生成一个 token，32 个头的 K、V 都要从显存读一遍。',
+    facts: ['每步读完整个 cache'], show: s3, add: ['core'], items: 4, cur: [3], cache: acct },
+  { title: '拼接 32 个头，输出投影', caption: '32 个头的输出拼回 4096 维，再乘 o_proj。cache 的大小和每步读的字节都正比于 KV 头数，下一代先砍的就是它。',
+    facts: ['16 KiB / token / 层'], show: s4, add: ['op', 'out'], items: 5, cur: [4], cache: acct },
+];
+const items: OpItem[] = [
+  { k: 'add', t: 'q/k/v_proj：4096 → 32 头 × 128 维' },
+  { k: 'add', t: 'RoPE：加在 q、k 的全部 128 维' },
+  { k: 'add', t: 'KV cache：新 token 的 k、v 追加到末尾' },
+  { k: 'add', t: '注意力：头 $i$ 只读头 $i$ 的 K、V' },
+  { k: 'add', t: 'concat + o_proj：32 个头拼回 4096 维' },
+];
+---
+
+<OpScene id="ds-mha" label="MHA：DeepSeek-V1-7B 一层注意力的算子图" title="DeepSeek-V1-7B 的一层" listTitle="一层里有什么" nodes={nodes} edges={edges} frames={frames} items={items} height={432} step={step} caption={caption} />

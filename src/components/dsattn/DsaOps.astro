@@ -1,0 +1,65 @@
+---
+/**
+ * DSA（DeepSeek-V3.2）：MLA 主路不变（画成紧凑版），右边那条道加一个 lightning indexer：
+ * indexer 投影 → indexer key cache → ReLU 加权打分 → top-2048，主注意力只 gather 选中的 2048 条。
+ * 维度按 V3.2 config：index_n_heads 64、index_head_dim 128、index_topk 2048。传 `step` 固定在某一帧。
+ */
+import OpScene from './OpScene.astro';
+import type { OpNode, OpEdge, OpFrame, OpItem } from './OpScene.astro';
+import { L1, L2, L3, W } from './lanes';
+interface Props { step?: number; caption?: string }
+const { step, caption } = Astro.props;
+
+const CW = L2 + W - L1; // 主注意力跨左边两条道
+const nodes: OpNode[] = [
+  { id: 'in', x: L2, y: 10, w: W, h: 36, t: '$h_t$', s: '[7168]', kind: 'in' },
+  { id: 'qa', x: L1, y: 64, w: W, t: 'wq_a', s: '7168 → 1536，RMSNorm', kind: 'q', mono: true },
+  { id: 'qb', x: L1, y: 118, w: W, t: 'wq_b', s: '1536 → 128 × 192', kind: 'q', mono: true },
+  { id: 'wukr', x: L1, y: 172, w: W, h: 48, t: '$q^C$ 乘 $W^{UK}$', s: '$q^R$ 加 RoPE → [128, 576]', kind: 'q' },
+  { id: 'kva', x: L2, y: 64, w: W, t: 'wkv_a', s: '7168 → 512 + 64', kind: 'kv', mono: true },
+  { id: 'cache', x: L2, y: 118, w: W, t: 'KV cache', s: '$[t,\\ 576]$', kind: 'cache' },
+  { id: 'gather', x: L2, y: 240, w: W, t: '取出 2048 条', s: '按 top-k 的下标', kind: 'idx' },
+  { id: 'iqk', x: L3, y: 64, w: W, t: 'indexer 投影', s: 'q 64 × 128，k 只有 128', kind: 'idx' },
+  { id: 'icache', x: L3, y: 118, w: W, t: 'indexer key cache', s: '$[t,\\ 128]$，FP8', kind: 'cache' },
+  { id: 'iscore', x: L3, y: 172, w: W, h: 48, t: '打分：全部 t 条', s: '$\\sum_j w_j\\, \\mathrm{ReLU}(q^I_j \\cdot k^I_s)$', kind: 'idx' },
+  { id: 'topk', x: L3, y: 240, w: W, t: 'top-2048', s: '先加因果 mask', kind: 'idx' },
+  { id: 'core0', x: L1, y: 310, w: CW, h: 48, t: '主注意力（MLA）', s: '每个 query 看全部 t 条', kind: 'core' },
+  { id: 'core3', x: L1, y: 310, w: CW, h: 48, t: '主注意力（MLA）', s: '只看选中的 2048 条', kind: 'core' },
+  { id: 'wuv', x: L1, y: 384, w: W, t: '× $W^{UV}$', s: '→ [128, 128]', kind: 'v' },
+  { id: 'op', x: L2, y: 384, w: W, t: 'concat + o_proj', s: '128 × 128 → 7168', kind: 'q' },
+  { id: 'out', x: L3, y: 384, w: W, t: '输出', s: '[7168]', kind: 'in' },
+];
+const edges: OpEdge[] = [
+  { from: 'in', to: 'qa' }, { from: 'qa', to: 'qb' }, { from: 'qb', to: 'wukr' },
+  { from: 'wukr', to: 'core0', d: 'M84 220 V 308' }, { from: 'wukr', to: 'core3', d: 'M84 220 V 308' },
+  { from: 'in', to: 'kva' }, { from: 'kva', to: 'cache' },
+  { from: 'cache', to: 'core0', d: 'M250 158 V 308', label: '全部 t 条', lx: 256, ly: 215 },
+  { from: 'cache', to: 'gather', d: 'M250 158 V 238' },
+  { from: 'gather', to: 'core3', d: 'M250 280 V 308' },
+  { from: 'in', to: 'iqk' }, { from: 'iqk', to: 'icache' }, { from: 'icache', to: 'iscore' }, { from: 'iscore', to: 'topk' },
+  { from: 'topk', to: 'gather', d: 'M342 260 H 326', label: '下标', lx: 328, ly: 252 },
+  { from: 'core0', to: 'wuv', d: 'M84 358 V 382' }, { from: 'core3', to: 'wuv', d: 'M84 358 V 382' },
+  { from: 'wuv', to: 'op' }, { from: 'op', to: 'out' },
+];
+const mla = ['in', 'qa', 'qb', 'wukr', 'kva', 'cache', 'wuv', 'op', 'out'];
+const frames: OpFrame[] = [
+  { title: '起点：V3 的 MLA', caption: 'V3.2 的主注意力和 V3 一样是 MLA，这里画成紧凑版：query 两段低秩，KV 压成 576 维。每个 query 仍要看全部 t 条，1M 上下文时每层约 82 GFLOP。',
+    facts: ['82 GFLOP / token / 层（1M）'], show: [...mla, 'core0'], items: 0, cache: '主 KV：每 token 每层 576 维' },
+  { title: '加一个 lightning indexer', caption: 'indexer 是一套刻意做小的投影：64 个头、每头 128 维，key 每个 token 只存一份，全程 FP8。它的 key 另存一份 cache。',
+    facts: ['indexer key：132 B / token / 层'], show: [...mla, 'core0', 'iqk', 'icache'], add: ['iqk', 'icache'], items: 2, cur: [0, 1], cache: '主 KV 576 维不变，另加 indexer key 132 B' },
+  { title: '给全部条目打分，选 top-2048', caption: '打分用 ReLU 加权求和，不做 softmax，论文说是为了吞吐。先加因果 mask，再取分数最高的 2048 条。',
+    facts: ['看 t 条 → 2048 条'], show: [...mla, 'core0', 'iqk', 'icache', 'iscore', 'topk'], add: ['iscore', 'topk'], items: 4, cur: [2, 3], cache: '主 KV 576 维不变，另加 indexer key 132 B' },
+  { title: '主注意力只看选中的条目', caption: '主注意力按 top-k 的下标从 cache 里取出 2048 条，只在这些条目上做 MLA。cache 一个字节没省，省的是计算。',
+    facts: ['82 GFLOP → 168 MFLOP'], show: [...mla, 'core3', 'iqk', 'icache', 'iscore', 'topk', 'gather'], add: ['gather'], chg: ['core3'], items: 6, cur: [4, 5], cache: '主 KV 576 维不变，另加 indexer key 132 B' },
+];
+const items: OpItem[] = [
+  { k: 'add', t: 'indexer 投影：64 头 × 128 维，key 每 token 只有 1 份' },
+  { k: 'add', t: 'indexer key cache：每 token 每层 132 B，FP8' },
+  { k: 'add', t: '打分：ReLU 加权求和，扫全部 t 条' },
+  { k: 'add', t: 'top-2048：加因果 mask 后取最高的 2048 条' },
+  { k: 'add', t: 'gather：主注意力只取这 2048 条' },
+  { k: 'note', t: '1M 时核心注意力 82 G → 0.17 GFLOP，indexer 16.4 GFLOP' },
+];
+---
+
+<OpScene id="ds-dsa" label="DSA：DeepSeek-V3.2 在 MLA 旁边加 lightning indexer，主注意力只看 top-2048" title="DeepSeek-V3.2 的一层" nodes={nodes} edges={edges} frames={frames} items={items} height={436} step={step} caption={caption} />

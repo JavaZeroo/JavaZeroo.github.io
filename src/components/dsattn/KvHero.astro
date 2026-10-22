@@ -1,0 +1,141 @@
+---
+/**
+ * 对比文开头的主动画：六代模型的全局 KV cache，统一换算到 1M（2^20）token 的上下文，按 80 GB 显卡计。
+ * 左栏是 6 张卡，卡里的填充随帧排空（scaleY，原点在底边），底部一条对数刻度，当前这一代的点亮起；
+ * 右栏把第一张卡放大成 80 格、每格 1 GiB，填充的格子按从右上到左下的顺序依次排空（scaleX）。
+ * 每 token 字节数：V1-7B 491,520 = 2×32×128×2 B×30 层；V1-67B 389,120（95 层，GQA-8）；V3 70,272 = 576×2 B×61 层；
+ * V3.2 48,068、V4-Flash 3,514、V4.1-Flash 890 取自 V4.1 论文 Figure 1b。1M 上下文的 GiB 数 = 每 token 字节数 / 1024。
+ * 传 `step` 固定在某一帧。
+ */
+import StepPlayer from '../figures/StepPlayer.astro';
+import type { Step, ElState, Move } from '../figures/StepPlayer.astro';
+interface Props { step?: number; caption?: string }
+const { step, caption } = Astro.props;
+
+const gens = [
+  { short: 'V1-7B', name: 'DeepSeek-V1-7B', arch: 'MHA', layers: '30 层', bytes: 491520 },
+  { short: 'V1-67B', name: 'DeepSeek-V1-67B', arch: 'GQA', layers: '95 层', bytes: 389120 },
+  { short: 'V3', name: 'DeepSeek-V3', arch: 'MLA', layers: '61 层', bytes: 70272 },
+  { short: 'V3.2', name: 'DeepSeek-V3.2', arch: 'MLA + DSA', layers: '61 层', bytes: 48068 },
+  { short: 'V4-Flash', name: 'DeepSeek-V4-Flash', arch: 'CSA + HCA', layers: '43 层', bytes: 3514 },
+  { short: 'V4.1-Flash', name: 'DeepSeek-V4.1-Flash', arch: 'CSA2', layers: '40 层', bytes: 890 },
+].map((g) => ({ ...g, gib: g.bytes / 1024 }));
+const CARD = 80;
+const fmtG = (x: number) => (x >= 100 ? x.toFixed(0) : x >= 10 ? x.toFixed(1) : x.toFixed(2).replace(/0$/, ''));
+
+// 左栏：6 张卡
+const CW = 124, CH = 74, CX = (k: number) => 30 + (k % 3) * 142, CY = (k: number) => 52 + Math.floor(k / 3) * 88;
+const cards = [0, 1, 2, 3, 4, 5];
+// 对数刻度：0.5 GiB … 800 GiB
+const LX0 = 40, LX1 = 440, LY = 306, L0 = Math.log10(0.5), L1 = Math.log10(800);
+const lx = (g: number) => LX0 + ((Math.log10(g) - L0) / (L1 - L0)) * (LX1 - LX0);
+const ticks = [{ g: 1, t: '1 GiB' }, { g: 10, t: '10 GiB' }, { g: 80, t: '80 GiB = 1 张卡' }];
+// 点的标签在轴上方排两行，挨得近的错开
+const row = [0, 1, 1, 0, 0, 0];
+// 右栏：80 格
+const GX = (i: number) => 32 + (i % 10) * 42, GY = (i: number) => 48 + (7 - Math.floor(i / 10)) * 31, GW = 38, GH = 27;
+const cells = [...Array(CARD).keys()];
+
+const N = gens.length;
+const only = (prefix: string, i: number): Record<string, ElState> =>
+  Object.fromEntries([...Array(N + 1).keys()].map((j) => [`${prefix}${j}`, j === i ? 'on' : 'hide']));
+// 第 i 帧：卡的填充、格子的填充、刻度上的点
+const fillMoves = (gib: number): Record<string, Move> => {
+  const m: Record<string, Move> = {};
+  const nc = gib / CARD;
+  cards.forEach((k) => { m[`card${k}`] = { sy: Math.max(0, Math.min(1, nc - k)), o: 'center bottom' }; });
+  const g = Math.min(gib, CARD);
+  cells.forEach((i) => { m[`cell${i}`] = { sx: Math.max(0, Math.min(1, g - i)), o: 'left center' }; });
+  return m;
+};
+const dots = (i: number, all = false): Record<string, ElState> =>
+  Object.fromEntries(gens.map((_, j) => [`dot${j}`, all || j === i ? 'on' : j < i ? 'dim' : 'hide']));
+
+const text = [
+  { title: '起点：MHA（V1-7B）', caption: 'DeepSeek-V1-7B 的 32 个头各存一份 K 和 V，30 层，BF16。每个 token 存 480 KiB，放满 1M 上下文要 480 GiB，正好 6 张 80 GB 的卡。', facts: ['480 KiB / token', '1M 上下文：480 GiB'] },
+  { title: 'GQA：KV 头 64 → 8', caption: 'DeepSeek-V1-67B 的层数是 7B 的三倍多，但 64 个 query 头只配 8 组 K、V。每个 token 380 KiB，比小它十倍的 7B 还少。', facts: ['480 → 380 GiB'] },
+  { title: 'MLA：只存 576 维', caption: 'DeepSeek-V3 把 K、V 联合压成一条 512 维 latent，再加 64 维位置分量，128 个头共用。第一次放进一张卡。', facts: ['380 → 68.6 GiB'] },
+  { title: 'DSA：存储不变', caption: 'DeepSeek-V3.2 的 DSA 只减少每个 query 看的条目数，cache 反而多了 indexer 的 key。这一步变小来自 V3.2 推理代码改用 FP8 存储。', facts: ['68.6 → 46.9 GiB（FP8 存储）'] },
+  { title: 'CSA + HCA：压缩条目', caption: 'DeepSeek-V4-Flash 开始减少存的条目数：CSA 每 4 个 token 存一条，HCA 每 128 个存一条，两种层交错。只剩一张卡的 4%。', facts: ['46.9 → 3.4 GiB'] },
+  { title: 'CSA2：跨层共用', caption: 'DeepSeek-V4.1-Flash 的 40 层里只有 4 层生成全局 KV，每条按 FP4 存。不到一格。', facts: ['3.4 → 0.87 GiB'] },
+  { title: '合起来：437 倍', caption: '刻度每格差 10 倍。每一代砍的是不同的量，所以能一路乘下去：V1-67B 到 V4.1-Flash 是 437 倍。', facts: ['480 GiB → 0.87 GiB'] },
+];
+const steps: Step[] = text.map((t, i) => {
+  const g = gens[Math.min(i, N - 1)];
+  return {
+    ...t,
+    state: { ...only('lab', i), ...only('num', i), ...dots(i, i === N), 'cards-panel': i >= 4 && i < N ? 'dim' : 'on', 'grid-panel': i < 2 ? 'dim' : 'on' },
+    move: fillMoves(g.gib),
+  };
+});
+const base: Record<string, ElState> = {};
+---
+
+<StepPlayer id="dsattn-hero" label="六代 DeepSeek 模型 1M 上下文的 KV cache，按 80 GB 显卡计" steps={steps} base={base} step={step} caption={caption}>
+  <div class="sp-panels">
+    <div class="sp-panel" data-el="cards-panel">
+      <svg viewBox="0 0 480 360" class="kvh" role="img" aria-label="六张 80 GB 显卡，填充表示 1M 上下文的 KV cache 占了多少">
+        <text class="ttl" x="30" y="22">1M 上下文的 KV cache 要几张 80 GB 显卡</text>
+        {[...gens, gens[N - 1]].map((g, i) => (
+          <text class="sub" x="30" y="40" data-el={`lab${i}`}>{i === N ? '六代合起来' : `${g.name} · ${g.arch} · ${g.layers}`}</text>
+        ))}
+        {cards.map((k) => (
+          <g>
+            <rect class="card" x={CX(k)} y={CY(k)} width={CW} height={CH} rx="8" />
+            <rect class="fill" data-el={`card${k}`} x={CX(k) + 5} y={CY(k) + 5} width={CW - 10} height={CH - 10} rx="5" />
+          </g>
+        ))}
+        {[...gens, gens[N - 1]].map((g, i) => (
+          <text class="big" x="30" y="246" data-el={`num${i}`}>
+            {i === N ? '缩小 437 倍（V1-67B → V4.1-Flash）' : `${fmtG(g.gib)} GiB${g.gib >= CARD ? ` = ${(g.gib / CARD).toFixed(g.gib / CARD % 1 ? 2 : 0)} 张卡` : `，一张卡的 ${(g.gib / CARD * 100).toFixed(g.gib / CARD < 0.1 ? 1 : 0)}%`}`}
+          </text>
+        ))}
+        <line class="axis" x1={LX0} y1={LY} x2={LX1} y2={LY} />
+        {ticks.map((t) => (
+          <g>
+            <line class="tick" x1={lx(t.g)} y1={LY - 5} x2={lx(t.g)} y2={LY + 5} />
+            {t.t && <text class="tlab" x={lx(t.g)} y={LY + 18} text-anchor="middle">{t.t}</text>}
+          </g>
+        ))}
+        {gens.map((g, j) => (
+          <g data-el={`dot${j}`}>
+            <circle class="dot" cx={lx(g.gib)} cy={LY} r="5" />
+            <text class="dlab" x={lx(g.gib)} y={LY - 12 - row[j] * 15} text-anchor="middle">{g.short}</text>
+          </g>
+        ))}
+        <text class="note" x={LX0} y="350">对数刻度，相邻两格差 10 倍</text>
+      </svg>
+    </div>
+    <div class="sp-panel" data-el="grid-panel">
+      <svg viewBox="0 0 480 360" class="kvh" role="img" aria-label="放大第一张卡，80 格每格 1 GiB">
+        <text class="ttl" x="32" y="22">放大第一张卡：每格 1 GiB，共 80 格</text>
+        {cells.map((i) => (
+          <g>
+            <rect class="cell" x={GX(i)} y={GY(i)} width={GW} height={GH} rx="3" />
+            <rect class="fill" data-el={`cell${i}`} x={GX(i) + 2} y={GY(i) + 2} width={GW - 4} height={GH - 4} rx="2" style={`transition-delay:${(CARD - 1 - i) * 7}ms`} />
+          </g>
+        ))}
+        {[...gens, gens[N - 1]].map((g, i) => (
+          <text class="big" x="32" y="326" data-el={`num${i}`}>
+            {i === N ? '' : g.gib >= CARD ? '80 格全满，还溢出到其他卡' : `${fmtG(g.gib)} 格`}
+          </text>
+        ))}
+      </svg>
+    </div>
+  </div>
+</StepPlayer>
+
+<style>
+  .ttl { fill: var(--text); font-size: 14px; font-weight: 600; }
+  .sub { fill: var(--text-2); font-size: 12px; }
+  .card { fill: var(--bg-2); stroke: var(--border-2); stroke-width: 1.4; }
+  .cell { fill: none; stroke: var(--border-2); stroke-width: 1; }
+  .fill { fill: color-mix(in srgb, var(--cat-amber) 70%, var(--bg-2)); }
+  .big { fill: var(--text); font-size: 17px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .axis { stroke: var(--text-2); stroke-width: 1.2; }
+  .tick { stroke: var(--text-2); stroke-width: 1.2; }
+  .tlab { fill: var(--muted); font-size: 11px; }
+  .dot { fill: var(--cat-amber); stroke: var(--bg-2); stroke-width: 1.5; }
+  .dlab { fill: var(--text); font-size: 11px; font-weight: 600; }
+  .note { fill: var(--muted); font-size: 11px; }
+</style>

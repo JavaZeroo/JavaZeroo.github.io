@@ -1,0 +1,66 @@
+---
+/**
+ * HCA（DeepSeek-V4）：从 CSA 的算子图出发，压缩器改成每 128 个 token 一条、不重叠，indexer 整条道去掉，
+ * 注意力看全部压缩条目加滑窗。其余（K = V、滑窗、sink、反旋转、分组输出）和 CSA 相同。传 `step` 固定在某一帧。
+ */
+import OpScene from './OpScene.astro';
+import type { OpNode, OpEdge, OpFrame, OpItem } from './OpScene.astro';
+import { L1, L2, L3, W, W3 } from './lanes';
+interface Props { step?: number; caption?: string }
+const { step, caption } = Astro.props;
+
+const nodes: OpNode[] = [
+  { id: 'in', x: L2, y: 10, w: W, h: 36, t: '$h_t$', s: '[7168]', kind: 'in' },
+  { id: 'qa', x: L1, y: 64, w: W, t: 'wq_a', s: '7168 → 1536，RMSNorm', kind: 'q', mono: true },
+  { id: 'qb', x: L1, y: 118, w: W, t: 'wq_b', s: '1536 → 128 × 512', kind: 'q', mono: true },
+  { id: 'qrope', x: L1, y: 172, w: W, t: 'RoPE', s: 'q 的末 64 维', kind: 'q' },
+  { id: 'kv', x: L2, y: 64, w: W, t: 'wkv', s: '7168 → 512，K = V', kind: 'kv', mono: true },
+  { id: 'comp4', x: L2, y: 118, w: W, t: '压缩器', s: '8 个 token → 1 条，步长 4', kind: 'kv' },
+  { id: 'comp128', x: L2, y: 118, w: W, t: '压缩器', s: '128 个 token → 1 条', kind: 'kv' },
+  { id: 'cache4', x: L2, y: 172, w: W, t: '压缩 KV cache', s: '$[t/4,\\ 512]$，FP8', kind: 'cache' },
+  { id: 'cache128', x: L2, y: 172, w: W, t: '压缩 KV cache', s: '$[t/128,\\ 512]$，FP8', kind: 'cache' },
+  { id: 'swa', x: L2, y: 240, w: 112, t: '滑窗 KV', s: '最近 128 个', kind: 'kv' },
+  { id: 'iqk', x: L3, y: 64, w: W, t: 'indexer 投影', s: 'key 也每 4 个 token 一条', kind: 'idx' },
+  { id: 'icache', x: L3, y: 118, w: W, t: 'indexer key cache', s: '$[t/4,\\ 128]$', kind: 'cache' },
+  { id: 'iscore', x: L3, y: 172, w: W, h: 48, t: '打分', s: '$\\sum_j w_j\\, \\mathrm{ReLU}(q^I_j \\cdot k^I_s)$', kind: 'idx' },
+  { id: 'topk', x: L3, y: 240, w: W, t: 'top-1024 → 取出', s: '= 4096 个 token', kind: 'idx' },
+  { id: 'core0', x: L1, y: 306, w: W3, h: 48, t: '注意力：滑窗 128 条 + 选中的 1024 条', s: '进同一个 softmax，分母另加 sink', kind: 'core' },
+  { id: 'core2', x: L1, y: 306, w: W3, h: 48, t: '注意力：滑窗 128 条 + 全部 t/128 条', s: '进同一个 softmax，分母另加 sink；1M 时 8320 条', kind: 'core' },
+  { id: 'irope', x: L1, y: 380, w: W, t: '反旋转', s: '输出末 64 维乘 $R_{-t}$', kind: 'q' },
+  { id: 'op', x: L2, y: 380, w: W, t: '分组 o_proj', s: '16 组 × (4096 → 1024)', kind: 'q' },
+  { id: 'out', x: L3, y: 380, w: W, t: '输出', s: '[7168]', kind: 'in' },
+];
+const edges: OpEdge[] = [
+  { from: 'in', to: 'qa' }, { from: 'qa', to: 'qb' }, { from: 'qb', to: 'qrope' },
+  { from: 'qrope', to: 'core0', d: 'M84 212 V 304' }, { from: 'qrope', to: 'core2', d: 'M84 212 V 304' },
+  { from: 'in', to: 'kv' }, { from: 'kv', to: 'comp4' }, { from: 'kv', to: 'comp128' },
+  { from: 'comp4', to: 'cache4' }, { from: 'comp128', to: 'cache128' },
+  { from: 'kv', to: 'swa', d: 'M176 92 H 168 V 260 H 174' },
+  { from: 'swa', to: 'core0', d: 'M232 280 V 304' }, { from: 'swa', to: 'core2', d: 'M232 280 V 304' },
+  { from: 'cache4', to: 'core0', d: 'M306 212 V 304' }, { from: 'cache128', to: 'core0', d: 'M306 212 V 304' }, { from: 'cache128', to: 'core2', d: 'M306 212 V 304', label: '全部', lx: 312, ly: 262 },
+  { from: 'in', to: 'iqk' }, { from: 'iqk', to: 'icache' }, { from: 'icache', to: 'iscore' }, { from: 'iscore', to: 'topk' },
+  { from: 'topk', to: 'core0', d: 'M416 280 V 304' },
+  { from: 'core0', to: 'irope', d: 'M84 354 V 378' }, { from: 'core2', to: 'irope', d: 'M84 354 V 378' },
+  { from: 'irope', to: 'op' }, { from: 'op', to: 'out' },
+];
+const keep = ['in', 'qa', 'qb', 'qrope', 'kv', 'swa', 'irope', 'op', 'out'], idx = ['iqk', 'icache', 'iscore', 'topk'];
+const h45 = '576 B ÷ 128 = 4.5 B / token / 层';
+const frames: OpFrame[] = [
+  { title: '起点：V4 的 CSA', caption: 'CSA 每 4 个 token 压一条，1M 上下文还剩 26 万多条，所以要靠 indexer 选 top-k。',
+    facts: ['1M → 262,144 条'], show: [...keep, 'comp4', 'cache4', ...idx, 'core0'], items: 0, cache: '144 B / token / 层（CSA）' },
+  { title: '压缩率拉到 128', caption: 'HCA 用同一类压缩器，但每 128 个 token 压一条，窗口不重叠。1M 上下文只剩 8192 条，每 token 每层只摊 4.5 B。',
+    facts: ['1M → 8192 条'], show: [...keep, 'comp128', 'cache128', ...idx, 'core0'], chg: ['comp128', 'cache128'], items: 1, cur: [0], cache: h45 },
+  { title: '去掉 indexer，全部都看', caption: '8192 条全看也算得起，indexer 整条去掉，可见集合按规则生成，只加因果边界。每个 query 看全部压缩条目加 128 个滑窗 token。',
+    facts: ['8192 + 128 = 8320 条'], show: [...keep, 'comp128', 'cache128', 'core2'], del: idx, chg: ['core2'], items: 3, cur: [1, 2], cache: h45 },
+  { title: '和 CSA 一层隔一层', caption: '一条覆盖 128 个 token，分辨率低，只能粗读。V4 让 CSA（精读、稀疏检索）和 HCA（粗读、全看）按层交错：V4-Pro 的 61 层里 30 层 CSA、31 层 HCA。',
+    facts: ['30 层 CSA + 31 层 HCA'], show: [...keep, 'comp128', 'cache128', 'core2'], items: 4, cur: [3], cache: h45 },
+];
+const items: OpItem[] = [
+  { k: 'chg', t: '压缩器：4 → 128 个 token 一条，不重叠' },
+  { k: 'del', t: 'indexer：条目少到可以全看' },
+  { k: 'chg', t: '注意力：全部压缩条目 + 滑窗 128' },
+  { k: 'note', t: '按层交错：V4-Pro 30 层 CSA、31 层 HCA' },
+];
+---
+
+<OpScene id="ds-hca" label="HCA：DeepSeek-V4 把压缩率拉到 128，去掉 indexer，全部条目都看" title="DeepSeek-V4 的 HCA 层" nodes={nodes} edges={edges} frames={frames} items={items} height={432} step={step} caption={caption} />

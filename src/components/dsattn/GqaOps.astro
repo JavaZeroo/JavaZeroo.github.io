@@ -1,0 +1,60 @@
+---
+/**
+ * GQA（DeepSeek-V1-67B）：从「假如 67B 用 MHA」的算子图出发，k_proj、v_proj 只出 8 组，cache 跟着变小，
+ * 读出后多一个 repeat_kv 把 8 组 expand 成 64 份。维度按 config：hidden 8192，64 个 query 头，8 个 KV 头，95 层。
+ * 传 `step` 固定在某一帧。
+ */
+import OpScene from './OpScene.astro';
+import type { OpNode, OpEdge, OpFrame, OpItem } from './OpScene.astro';
+import { L1, L2, L3, W, W2, W3 } from './lanes';
+interface Props { step?: number; caption?: string }
+const { step, caption } = Astro.props;
+
+const nodes: OpNode[] = [
+  { id: 'in', x: L2, y: 10, w: W, h: 36, t: '$h_t$', s: '[8192]', kind: 'in' },
+  { id: 'qp', x: L1, y: 72, w: W, t: 'q_proj', s: '8192 → 64 × 128', kind: 'q', mono: true },
+  { id: 'kp0', x: L2, y: 72, w: W, t: 'k_proj', s: '8192 → 64 × 128', kind: 'k', mono: true },
+  { id: 'kp1', x: L2, y: 72, w: W, t: 'k_proj', s: '8192 → 8 × 128', kind: 'k', mono: true },
+  { id: 'vp0', x: L3, y: 72, w: W, t: 'v_proj', s: '8192 → 64 × 128', kind: 'v', mono: true },
+  { id: 'vp1', x: L3, y: 72, w: W, t: 'v_proj', s: '8192 → 8 × 128', kind: 'v', mono: true },
+  { id: 'rq', x: L1, y: 136, w: W, t: 'RoPE', s: '全部 128 维', kind: 'q' },
+  { id: 'rk', x: L2, y: 136, w: W, t: 'RoPE', s: '全部 128 维', kind: 'k' },
+  { id: 'cache0', x: L2, y: 206, w: W2, h: 44, t: 'KV cache', s: 'K、V 各 $[t,\\ 64,\\ 128]$', kind: 'cache' },
+  { id: 'cache1', x: L2, y: 206, w: W2, h: 44, t: 'KV cache', s: 'K、V 各 $[t,\\ 8,\\ 128]$', kind: 'cache' },
+  { id: 'rep', x: L2, y: 272, w: W2, t: 'repeat_kv × 8', s: 'expand：$[t, 8, 128] \\to [t, 64, 128]$', kind: 'k' },
+  { id: 'core0', x: L1, y: 336, w: W3, h: 48, t: '注意力：64 个头各算各的', s: '头 $i$ 读第 $i$ 份 K、V', kind: 'core' },
+  { id: 'core1', x: L1, y: 336, w: W3, h: 48, t: '注意力：同组的 8 个头读同一份 K、V', s: '头 $i$ 读第 $\\lceil i / 8 \\rceil$ 组', kind: 'core' },
+  { id: 'op', x: L2, y: 422, w: W, t: 'concat + o_proj', s: '64 × 128 → 8192', kind: 'q' },
+  { id: 'out', x: L3, y: 422, w: W, t: '输出', s: '[8192]', kind: 'in' },
+];
+const edges: OpEdge[] = [
+  { from: 'in', to: 'qp' }, { from: 'in', to: 'kp0' }, { from: 'in', to: 'kp1' }, { from: 'in', to: 'vp0' }, { from: 'in', to: 'vp1' },
+  { from: 'qp', to: 'rq' }, { from: 'kp0', to: 'rk' }, { from: 'kp1', to: 'rk' },
+  { from: 'rk', to: 'cache0', d: 'M250 176 V 204' }, { from: 'rk', to: 'cache1', d: 'M250 176 V 204' },
+  { from: 'vp0', to: 'cache0', d: 'M416 112 V 204' }, { from: 'vp1', to: 'cache1', d: 'M416 112 V 204' },
+  { from: 'rq', to: 'core0', d: 'M84 176 V 334', label: 'q：64 个头', lx: 92, ly: 256 },
+  { from: 'rq', to: 'core1', d: 'M84 176 V 334', label: 'q：64 个头', lx: 92, ly: 256 },
+  { from: 'cache0', to: 'core0', d: 'M333 250 V 334', label: '64 份', lx: 341, ly: 300 },
+  { from: 'cache1', to: 'core0', d: 'M333 250 V 334', label: '只有 8 份？', lx: 341, ly: 300 },
+  { from: 'cache1', to: 'rep', d: 'M333 250 V 270' },
+  { from: 'rep', to: 'core1', d: 'M333 312 V 334', label: '64 份', lx: 341, ly: 327 },
+  { from: 'core0', to: 'op', d: 'M250 384 V 420' }, { from: 'core1', to: 'op', d: 'M250 384 V 420' },
+  { from: 'op', to: 'out' },
+];
+const base = ['in', 'qp', 'rq', 'rk', 'op', 'out'];
+const frames: OpFrame[] = [
+  { title: '起点：假如 67B 用 MHA', caption: 'DeepSeek-V1-67B 有 64 个 query 头、95 层。如果照 MHA 每个头各存一份 K、V，每 token 每层 32 KiB，95 层将近 3 MiB。',
+    facts: ['假想 MHA：3 MiB / token'], show: [...base, 'kp0', 'vp0', 'cache0', 'core0'], items: 0, cache: '假想 MHA：每 token 每层 32 KiB，95 层约 3 MiB' },
+  { title: 'k_proj、v_proj 只出 8 组', caption: 'GQA 是 Google 在 2023 年提出的，DeepSeek 在 67B 上采用。K、V 的头数从 64 砍到 8，cache 和每步读的字节都除以 8；可是 64 个 query 头要和 64 份 K 打分，头数对不上了。',
+    facts: ['KV 头：64 → 8'], show: [...base, 'kp1', 'vp1', 'cache1', 'core0'], chg: ['kp1', 'vp1', 'cache1'], items: 2, cur: [0, 1], cache: '每 token 每层 4 KiB，95 层 380 KiB' },
+  { title: '读出后 repeat_kv 复制', caption: '读出 cache 以后，repeat_kv 把 8 组 K、V expand 成 64 份再算分，同组的 8 个 query 头读同一份。这只是逻辑上的复制，cache 里始终只有 8 组。',
+    facts: ['380 KiB / token（95 层）'], show: [...base, 'kp1', 'vp1', 'cache1', 'rep', 'core1'], add: ['rep'], chg: ['core1'], items: 3, cur: [2], cache: '每 token 每层 4 KiB，95 层 380 KiB' },
+];
+const items: OpItem[] = [
+  { k: 'chg', t: 'k_proj、v_proj：64 个头 → 8 组' },
+  { k: 'chg', t: 'KV cache：$[t, 64, 128]$ → $[t, 8, 128]$' },
+  { k: 'add', t: 'repeat_kv：读出后 expand 成 64 份，不占显存' },
+];
+---
+
+<OpScene id="ds-gqa" label="GQA：DeepSeek-V1-67B 把 KV 头从 64 砍到 8 组" title="DeepSeek-V1-67B 的一层" nodes={nodes} edges={edges} frames={frames} items={items} height={474} step={step} caption={caption} />

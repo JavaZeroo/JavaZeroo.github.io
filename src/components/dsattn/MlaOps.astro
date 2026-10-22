@@ -1,0 +1,114 @@
+---
+/**
+ * MLA（DeepSeek-V3）：从「每个头各存 K、V」的算子图出发，一帧一处改成 MLA。
+ * 1）先拿掉 RoPE；2）k_proj 换成 wkv_a，cache 存 512 维 c^KV，K 用时乘 W^UK 展开；3）V 也从 c^KV 乘 W^UV 展开，v_proj 去掉；
+ * 4）W^UK 挪到 query 一侧；5）W^UV 挪到注意力之后；6）key 另出 64 维 k^R 加 RoPE，cache 576 维；7）query 多出 q^R；
+ * 8）query 换成 wq_a + wq_b 两段低秩。维度按 V3 config：hidden 7168，128 头，q_lora 1536，kv_lora 512，rope 64。
+ * 注意力框只占右边两条道，左边那条道留给 W^UK、W^UV 挪位时走。传 `step` 固定在某一帧。
+ */
+import OpScene from './OpScene.astro';
+import type { OpNode, OpEdge, OpFrame, OpItem } from './OpScene.astro';
+import { L1, L2, L3, W, W2 } from './lanes';
+interface Props { step?: number; caption?: string }
+const { step, caption } = Astro.props;
+
+const nodes: OpNode[] = [
+  { id: 'in', x: L2, y: 10, w: W, h: 36, t: '$h_t$', s: '[7168]', kind: 'in' },
+  // query 道
+  { id: 'qa', x: L1, y: 64, w: W, t: 'wq_a', s: '7168 → 1536，RMSNorm', kind: 'q', mono: true },
+  { id: 'qp0', x: L1, y: 118, w: W, t: 'q_proj', s: '7168 → 128 × 128', kind: 'q', mono: true },
+  { id: 'qp3', x: L1, y: 118, w: W, t: 'q_proj', s: '7168 → 128 × (128 + 64)', kind: 'q', mono: true },
+  { id: 'qb', x: L1, y: 118, w: W, t: 'wq_b', s: '1536 → 128 × (128 + 64)', kind: 'q', mono: true },
+  { id: 'rq0', x: L1, y: 172, w: W, t: 'RoPE', s: '全部 128 维', kind: 'q' },
+  { id: 'wuk3', x: L1, y: 172, w: W, h: 48, t: '$q^C$ 乘 $W^{UK}$', s: '$q^R$ 加 RoPE → [128, 576]', kind: 'q' },
+  // KV 道
+  { id: 'kp0', x: L2, y: 118, w: W, t: 'k_proj', s: '7168 → 128 × 128', kind: 'k', mono: true },
+  { id: 'kva', x: L2, y: 118, w: W, t: 'wkv_a', s: '7168 → 512，RMSNorm', kind: 'kv', mono: true },
+  { id: 'kva3', x: L2, y: 118, w: W, t: 'wkv_a', s: '7168 → 512 + 64', kind: 'kv', mono: true },
+  { id: 'vp0', x: L3, y: 118, w: W, t: 'v_proj', s: '7168 → 128 × 128', kind: 'v', mono: true },
+  { id: 'rk0', x: L2, y: 172, w: W, t: 'RoPE', s: '全部 128 维', kind: 'k' },
+  { id: 'kr', x: L3, y: 172, w: W, t: '$k^R$：RoPE', s: '64 维，所有头共用', kind: 'k' },
+  { id: 'cache0', x: L2, y: 236, w: W2, h: 44, t: 'KV cache', s: 'K、V 各 $[t,\\ 128,\\ 128]$', kind: 'cache' },
+  { id: 'cache2', x: L2, y: 236, w: W2, h: 44, t: 'KV cache：$c^{KV}$ 和 V', s: '$[t,\\ 512]$ 和 $[t,\\ 128,\\ 128]$', kind: 'cache' },
+  { id: 'cache1', x: L2, y: 236, w: W2, h: 44, t: 'KV cache：只存 $c^{KV}$', s: '$[t,\\ 512]$', kind: 'cache' },
+  { id: 'cache3', x: L2, y: 236, w: W2, h: 44, t: 'KV cache：$[\\,c^{KV};\\ k^R\\,]$', s: '$[t,\\ 576]$', kind: 'cache' },
+  // 注意力与输出
+  { id: 'core0', x: L2, y: 364, w: W2, h: 48, t: '注意力：每个头读自己的 K、V', s: '$\\mathrm{softmax}(q_i K_i^{\\top} / \\sqrt{d})\\, V_i$', kind: 'core' },
+  { id: 'core4', x: L2, y: 364, w: W2, h: 48, t: '注意力：K 不展开', s: '打分 $= (q_i^{\\top} W^{UK}_i)\\, c^{KV}$，512 维', kind: 'core' },
+  { id: 'core5', x: L2, y: 364, w: W2, h: 48, t: '注意力：128 个头读同一条 $c^{KV}$', s: 'K、V 都不展开，推理时等于 MQA', kind: 'core' },
+  { id: 'core3', x: L2, y: 364, w: W2, h: 48, t: '打分：$q^C W^{UK} c^{KV} + q^R \\cdot k^R$', s: '576 维，128 个头共用一条', kind: 'core' },
+  { id: 'op', x: L2, y: 440, w: W, t: 'concat + o_proj', s: '128 × 128 → 7168', kind: 'q' },
+  { id: 'out', x: L3, y: 440, w: W, t: '输出', s: '[7168]', kind: 'in' },
+  // 两块上投影：先在 cache 下面展开 K、V，再挪到 query 一侧和注意力之后
+  { id: 'uk', x: L2, y: 300, w: W, t: '$W^{UK}$', s: '每头一个 128 × 512', kind: 'k', at: { 4: { x: L1, y: 172 } } },
+  { id: 'uv', x: L3, y: 300, w: W, t: '$W^{UV}$', s: '每头一个 128 × 512', kind: 'v', at: { 5: { x: L1, y: 440 } } },
+];
+const qIn = 'M84 158 V 388 H 174', toCore = (y: number) => `M84 ${y} V 388 H 174`;
+const edges: OpEdge[] = [
+  { from: 'in', to: 'qp0' }, { from: 'in', to: 'qp3' }, { from: 'in', to: 'qa' }, { from: 'qa', to: 'qb' },
+  { from: 'in', to: 'kp0' }, { from: 'in', to: 'kva' }, { from: 'in', to: 'kva3' }, { from: 'in', to: 'vp0' },
+  // query 怎么进注意力
+  { from: 'qp0', to: 'rq0' }, { from: 'rq0', to: 'core0', d: toCore(212), frames: [0, 1] },
+  { from: 'qp0', to: 'core0', d: qIn, frames: [1, 2, 3] },
+  { from: 'qp0', to: 'uk', frames: [4, 5, 6] },
+  { from: 'uk', to: 'core4', d: toCore(212), frames: [4] }, { from: 'uk', to: 'core5', d: toCore(212), frames: [5, 6] },
+  { from: 'qp3', to: 'wuk3' }, { from: 'qb', to: 'wuk3' }, { from: 'wuk3', to: 'core3', d: toCore(220) },
+  // K、V 怎么进 cache
+  { from: 'kp0', to: 'rk0' }, { from: 'rk0', to: 'cache0', d: 'M250 212 V 234' },
+  { from: 'kp0', to: 'cache0', d: 'M250 158 V 234', frames: [1] },
+  { from: 'vp0', to: 'cache0', d: 'M416 158 V 234' }, { from: 'vp0', to: 'cache2', d: 'M416 158 V 234' },
+  { from: 'kva', to: 'cache2', d: 'M250 158 V 234', label: '$c^{KV}$', lx: 256, ly: 200 },
+  { from: 'kva', to: 'cache1', d: 'M250 158 V 234', label: '$c^{KV}$', lx: 256, ly: 200 },
+  { from: 'kva3', to: 'cache3', d: 'M250 158 V 234', label: '$c^{KV}$', lx: 256, ly: 200 },
+  { from: 'kva3', to: 'kr', d: 'M324 138 H 416 V 170' }, { from: 'kr', to: 'cache3', d: 'M416 212 V 234' },
+  // cache 怎么进注意力
+  { from: 'cache0', to: 'core0', d: 'M333 280 V 362', frames: [0, 1] },
+  { from: 'cache2', to: 'uk', d: 'M250 280 V 298', frames: [2] }, { from: 'cache1', to: 'uk', d: 'M250 280 V 298', frames: [3] },
+  { from: 'uk', to: 'core0', d: 'M250 340 V 362', frames: [2, 3] },
+  { from: 'cache2', to: 'core0', d: 'M416 280 V 362', label: 'V', lx: 422, ly: 328, frames: [2] },
+  { from: 'cache1', to: 'uv', d: 'M416 280 V 298', frames: [3, 4] },
+  { from: 'uv', to: 'core0', d: 'M416 340 V 362', frames: [3] }, { from: 'uv', to: 'core4', d: 'M416 340 V 362', frames: [4] },
+  { from: 'cache1', to: 'core4', d: 'M250 280 V 362', frames: [4] },
+  { from: 'cache1', to: 'core5', d: 'M333 280 V 362' }, { from: 'cache3', to: 'core5', d: 'M333 280 V 362' }, { from: 'cache3', to: 'core3', d: 'M333 280 V 362' },
+  // 输出
+  { from: 'core0', to: 'op', d: 'M250 412 V 438' }, { from: 'core4', to: 'op', d: 'M250 412 V 438' },
+  { from: 'core5', to: 'uv', d: 'M200 412 V 426 H 84 V 438', frames: [5, 6] }, { from: 'core3', to: 'uv', d: 'M200 412 V 426 H 84 V 438', frames: [7, 8] },
+  { from: 'uv', to: 'op', d: 'M158 460 H 174', frames: [5, 6, 7, 8] },
+  { from: 'op', to: 'out' },
+];
+const io = ['in', 'op', 'out'];
+const n512 = '每 token 每层 512 个数';
+const c3 = '每 token 每层 576 个数，BF16 1152 B；61 层共 68.6 KiB';
+const frames: OpFrame[] = [
+  { title: '起点：每个头各存 K、V', caption: 'DeepSeek-V3 有 128 个 query 头，每头 128 维。照 MHA 的做法，每个头各存一份 K 和 V，每 token 每层 32768 个数。',
+    facts: ['32768 个数 / token / 层'], show: [...io, 'qp0', 'rq0', 'kp0', 'rk0', 'vp0', 'cache0', 'core0'], items: 0, cache: '每 token 每层 32768 个数（128 头 × 128 维 × K、V）' },
+  { title: '先拿掉 RoPE', caption: '为了看清 K、V 怎么压，先把 q、k 上的 RoPE 拿掉，第 6、7 步再放回来。现在 q、k、v 都只是一次线性投影。',
+    facts: ['cache 不变'], show: [...io, 'qp0', 'kp0', 'vp0', 'cache0', 'core0'], del: ['rq0', 'rk0'], items: 1, cur: [0], cache: '每 token 每层 32768 个数（128 头 × 128 维 × K、V）' },
+  { title: 'K 改由 512 维 latent 展开', caption: 'k_proj 换成 wkv_a：把 $h_t$ 压成 512 维的 $c^{KV}$，cache 只存它。用到时每个头乘自己的 $W^{UK}_i$，展开成 128 维的 $k_i$。V 暂时照旧。',
+    facts: ['K：16384 → 512 个数'], show: [...io, 'qp0', 'kva', 'vp0', 'cache2', 'uk', 'core0'], chg: ['kva', 'cache2'], add: ['uk'], items: 2, cur: [1], cache: '每 token 每层 512 + 16384 = 16896 个数' },
+  { title: 'V 也从同一条 latent 展开', caption: 'V 也改成从同一条 $c^{KV}$ 乘 $W^{UV}_i$ 展开，v_proj 去掉，cache 只剩 512 维。K、V 共用一条 latent，这就是低秩联合压缩；代码里把 $W^{UK}$、$W^{UV}$ 拼成一个矩阵，叫 kv_b_proj。',
+    facts: ['32768 → 512 个数'], show: [...io, 'qp0', 'kva', 'cache1', 'uk', 'uv', 'core0'], del: ['vp0'], chg: ['cache1'], add: ['uv'], items: 3, cur: [2], cache: n512 },
+  { title: 'K 的上投影挪到 query 一侧', caption: '矩阵乘法满足结合律：$q_i^{\\top} (W^{UK}_i c) = (q_i^{\\top} W^{UK}_i)\\, c$。推理时先把 $q_i$ 乘上 $W^{UK}_i$ 变成 512 维，K 就不用展开，每个头直接和 $c^{KV}$ 点积。',
+    facts: ['点积：128 → 512 维'], show: [...io, 'qp0', 'uk', 'kva', 'cache1', 'uv', 'core4'], chg: ['uk', 'core4'], items: 4, cur: [3], cache: n512 },
+  { title: 'V 的上投影挪到注意力之后', caption: '加权求和也是线性的：$\\sum_s p_s\\, W^{UV}_i c_s = W^{UV}_i \\sum_s p_s\\, c_s$。先对 $c^{KV}$ 加权求和，再乘 $W^{UV}_i$，V 也不用展开。128 个头读同一条 512 维，推理时等于 MQA。',
+    facts: ['推理时 128 头共用 1 条'], show: [...io, 'qp0', 'uk', 'kva', 'cache1', 'uv', 'core5'], chg: ['uv', 'core5'], items: 5, cur: [4], cache: n512 },
+  { title: 'key 的位置信息另走 64 维', caption: 'RoPE 的旋转矩阵随位置变，夹在 $q_i^{\\top}$ 和 $W^{UK}_i$ 中间就没法预先乘好，所以 $c^{KV}$ 不加 RoPE。wkv_a 另出 64 维的 $k^R$ 单独加 RoPE，所有头共用一份，和 $c^{KV}$ 一起存。',
+    facts: ['512 + 64 = 576 个数'], show: [...io, 'qp0', 'uk', 'kva3', 'kr', 'cache3', 'uv', 'core5'], chg: ['kva3', 'cache3'], add: ['kr'], items: 6, cur: [5], cache: c3 },
+  { title: 'query 对应多出 64 维', caption: 'query 每头多出 64 维的 $q^R$，加 RoPE 后和 $k^R$ 点积。一个头的打分是两项之和：$q^C$ 乘 $W^{UK}$ 后和 $c^{KV}$ 点 512 维，$q^R$ 和 $k^R$ 点 64 维。',
+    facts: ['打分：512 + 64 维'], show: [...io, 'qp3', 'wuk3', 'kva3', 'kr', 'cache3', 'uv', 'core3'], chg: ['qp3', 'wuk3', 'core3'], items: 7, cur: [6], cache: c3 },
+  { title: 'query 也走低秩两段', caption: 'q_proj 换成 wq_a（7168 → 1536）和 wq_b 两段，中间加 RMSNorm。这一步不影响 cache，省的是训练时的激活。',
+    facts: ['68.6 KiB / token（61 层）'], show: [...io, 'qa', 'qb', 'wuk3', 'kva3', 'kr', 'cache3', 'uv', 'core3'], add: ['qa'], chg: ['qb'], items: 8, cur: [7], cache: c3 },
+];
+const items: OpItem[] = [
+  { k: 'note', t: 'RoPE 先拿掉，第 6、7 步放回来' },
+  { k: 'chg', t: 'k_proj → wkv_a：只存 512 维 $c^{KV}$，K 由 $W^{UK}$ 展开' },
+  { k: 'del', t: 'v_proj：V 也从 $c^{KV}$ 乘 $W^{UV}$ 展开' },
+  { k: 'chg', t: '$W^{UK}$ 挪到 query 一侧，K 不用展开' },
+  { k: 'chg', t: '$W^{UV}$ 挪到注意力之后，V 不用展开' },
+  { k: 'add', t: '$k^R$：64 维单独加 RoPE，cache 576 维' },
+  { k: 'chg', t: 'query 多出 64 维 $q^R$，和 $k^R$ 点积' },
+  { k: 'chg', t: 'query：wq_a + wq_b 两段低秩' },
+];
+---
+
+<OpScene id="ds-mla" label="MLA：DeepSeek-V3 把 K、V 压成一条 latent，两块上投影挪到两侧，位置单独走 64 维" title="DeepSeek-V3 的一层" nodes={nodes} edges={edges} frames={frames} items={items} height={492} step={step} caption={caption} />

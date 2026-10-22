@@ -1,0 +1,114 @@
+---
+/**
+ * CSA（DeepSeek-V4）：从 V3.2 的 DSA 算子图出发，一帧一处改成 CSA。
+ * 1）W^UK 并进 wq_b，query 每头直接 512 维；2）RoPE 改加在 512 维的末 64 维，不再单存 k^R，cache 576 → 512；
+ * 3）W^UV 并进 o_proj，同一条既当 K 又当 V；4）输出末 64 维反旋转；5）压缩器，cache 变成 [t/4, 512]；
+ * 6）indexer 的 key 也压缩，top-1024；7）滑窗 KV 和 sink；8）输出投影分 16 组。维度按 V4-Pro config。传 `step` 固定在某一帧。
+ */
+import OpScene from './OpScene.astro';
+import type { OpNode, OpEdge, OpFrame, OpItem } from './OpScene.astro';
+import { L1, L2, L3, W, W3 } from './lanes';
+interface Props { step?: number; caption?: string }
+const { step, caption } = Astro.props;
+
+const nodes: OpNode[] = [
+  { id: 'in', x: L2, y: 10, w: W, h: 36, t: '$h_t$', s: '[7168]', kind: 'in' },
+  // query 道
+  { id: 'qa', x: L1, y: 64, w: W, t: 'wq_a', s: '7168 → 1536，RMSNorm', kind: 'q', mono: true },
+  { id: 'qb', x: L1, y: 118, w: W, t: 'wq_b', s: '1536 → 128 × 192', kind: 'q', mono: true },
+  { id: 'qb2', x: L1, y: 118, w: W, t: 'wq_b', s: '1536 → 128 × (512 + 64)', kind: 'q', mono: true },
+  { id: 'qb1', x: L1, y: 118, w: W, t: 'wq_b', s: '1536 → 128 × 512', kind: 'q', mono: true },
+  { id: 'wukr', x: L1, y: 172, w: W, h: 48, t: '$q^C$ 乘 $W^{UK}$', s: '$q^R$ 加 RoPE → [128, 576]', kind: 'q' },
+  { id: 'qr64', x: L1, y: 172, w: W, t: 'RoPE', s: '$q^R$ 的 64 维', kind: 'q' },
+  { id: 'qrope', x: L1, y: 172, w: W, t: 'RoPE', s: 'q 的末 64 维', kind: 'q' },
+  // KV 道
+  { id: 'kva', x: L2, y: 64, w: W, t: 'wkv_a', s: '7168 → 512 + 64', kind: 'kv', mono: true },
+  { id: 'kv1', x: L2, y: 64, w: W, t: 'wkv', s: '7168 → 512，末 64 维 RoPE', kind: 'kv', mono: true },
+  { id: 'comp', x: L2, y: 118, w: W, t: '压缩器', s: '8 个 token → 1 条，步长 4', kind: 'kv' },
+  { id: 'cache0', x: L2, y: 172, w: W, t: 'KV cache', s: '$[t,\\ 576]$', kind: 'cache' },
+  { id: 'cache1', x: L2, y: 172, w: W, t: 'KV cache', s: '$[t,\\ 512]$', kind: 'cache' },
+  { id: 'cache2', x: L2, y: 172, w: W, t: '压缩 KV cache', s: '$[t/4,\\ 512]$，FP8', kind: 'cache' },
+  { id: 'swa', x: L2, y: 240, w: 112, t: '滑窗 KV', s: '最近 128 个', kind: 'kv' },
+  // indexer 道
+  { id: 'iqk', x: L3, y: 64, w: W, t: 'indexer 投影', s: 'q 64 × 128，k 只有 128', kind: 'idx' },
+  { id: 'iqk3', x: L3, y: 64, w: W, t: 'indexer 投影', s: 'key 也每 4 个 token 一条', kind: 'idx' },
+  { id: 'icache', x: L3, y: 118, w: W, t: 'indexer key cache', s: '$[t,\\ 128]$，FP8', kind: 'cache' },
+  { id: 'icache3', x: L3, y: 118, w: W, t: 'indexer key cache', s: '$[t/4,\\ 128]$', kind: 'cache' },
+  { id: 'iscore', x: L3, y: 172, w: W, h: 48, t: '打分', s: '$\\sum_j w_j\\, \\mathrm{ReLU}(q^I_j \\cdot k^I_s)$', kind: 'idx' },
+  { id: 'topk0', x: L3, y: 240, w: W, t: 'top-2048 → 取出', s: '先加因果 mask', kind: 'idx' },
+  { id: 'topk3', x: L3, y: 240, w: W, t: 'top-1024 → 取出', s: '= 4096 个 token', kind: 'idx' },
+  // 注意力与输出
+  { id: 'core0', x: L1, y: 306, w: W3, h: 48, t: '主注意力（MLA）', s: '只看选中的 2048 条', kind: 'core' },
+  { id: 'core1', x: L1, y: 306, w: W3, h: 48, t: '注意力：同一条 512 维既当 K 又当 V', s: 'K = V，128 个头共用一条', kind: 'core' },
+  { id: 'core4', x: L1, y: 306, w: W3, h: 48, t: '注意力：滑窗 128 条 + 选中的压缩条目', s: '进同一个 softmax，分母另加 sink', kind: 'core' },
+  { id: 'wuv', x: L1, y: 380, w: W, t: '× $W^{UV}$', s: '→ [128, 128]', kind: 'v' },
+  { id: 'irope', x: L1, y: 380, w: W, t: '反旋转', s: '输出末 64 维乘 $R_{-t}$', kind: 'q' },
+  { id: 'op0', x: L2, y: 380, w: W, t: 'concat + o_proj', s: '128 × 128 → 7168', kind: 'q' },
+  { id: 'op1', x: L2, y: 380, w: W, t: 'concat + o_proj', s: '128 × 512 → 7168', kind: 'q' },
+  { id: 'op5', x: L2, y: 380, w: W, t: '分组 o_proj', s: '16 组 × (4096 → 1024)', kind: 'q' },
+  { id: 'out', x: L3, y: 380, w: W, t: '输出', s: '[7168]', kind: 'in' },
+];
+const qCore = (y: number) => `M84 ${y} V 304`;
+const edges: OpEdge[] = [
+  { from: 'in', to: 'qa' }, { from: 'qa', to: 'qb' }, { from: 'qa', to: 'qb2' }, { from: 'qa', to: 'qb1' },
+  { from: 'qb', to: 'wukr' }, { from: 'wukr', to: 'core0', d: qCore(220) },
+  { from: 'qb2', to: 'qr64' }, { from: 'qr64', to: 'core0', d: qCore(212) },
+  { from: 'qb1', to: 'qrope' }, { from: 'qrope', to: 'core0', d: qCore(212) }, { from: 'qrope', to: 'core1', d: qCore(212) }, { from: 'qrope', to: 'core4', d: qCore(212) },
+  { from: 'in', to: 'kva' }, { from: 'in', to: 'kv1' },
+  { from: 'kva', to: 'cache0', d: 'M250 104 V 170' }, { from: 'kv1', to: 'cache1', d: 'M250 104 V 170' },
+  { from: 'kv1', to: 'comp' }, { from: 'comp', to: 'cache2' },
+  { from: 'kv1', to: 'swa', d: 'M176 92 H 168 V 260 H 174', label: '每个 token', lx: 112, ly: 276 },
+  { from: 'swa', to: 'core4', d: 'M232 280 V 304' },
+  { from: 'cache0', to: 'core0', d: 'M306 212 V 304' }, { from: 'cache1', to: 'core0', d: 'M306 212 V 304' }, { from: 'cache1', to: 'core1', d: 'M306 212 V 304' },
+  { from: 'cache2', to: 'core1', d: 'M306 212 V 304' }, { from: 'cache2', to: 'core4', d: 'M306 212 V 304' },
+  { from: 'in', to: 'iqk' }, { from: 'in', to: 'iqk3' },
+  { from: 'iqk', to: 'icache' }, { from: 'iqk3', to: 'icache3' },
+  { from: 'icache', to: 'iscore' }, { from: 'icache3', to: 'iscore' },
+  { from: 'iscore', to: 'topk0' }, { from: 'iscore', to: 'topk3' },
+  { from: 'topk0', to: 'core0', d: 'M416 280 V 304' }, { from: 'topk0', to: 'core1', d: 'M416 280 V 304' },
+  { from: 'topk3', to: 'core1', d: 'M416 280 V 304' }, { from: 'topk3', to: 'core4', d: 'M416 280 V 304' },
+  { from: 'core0', to: 'wuv', d: 'M84 354 V 378' }, { from: 'wuv', to: 'op0' },
+  { from: 'core1', to: 'op1', d: 'M250 354 V 378', frames: [3] },
+  { from: 'core1', to: 'irope', d: 'M84 354 V 378' }, { from: 'core4', to: 'irope', d: 'M84 354 V 378' },
+  { from: 'irope', to: 'op1' }, { from: 'irope', to: 'op5' },
+  { from: 'op0', to: 'out' }, { from: 'op1', to: 'out' }, { from: 'op5', to: 'out' },
+];
+const idx0 = ['iqk', 'icache', 'iscore', 'topk0'], idx3 = ['iqk3', 'icache3', 'iscore', 'topk3'];
+const tail = ['in', 'qa', 'out'];
+const v4q = [...tail, 'qb1', 'qrope', 'kv1'];
+const e576 = '每 token 每层 576 维，另加 indexer key', e512 = '每 token 每层 512 维，另加 indexer key';
+const e144 = '每 4 个 token 一条 576 B：144 B / token / 层';
+const frames: OpFrame[] = [
+  { title: '起点：V3.2 的 DSA', caption: 'V3.2 的 cache 里每个 token 一条，indexer 也逐个 token 打分。1M 上下文、61 层，cache 约 46 GiB。',
+    facts: ['每个 token 一条'], show: [...tail, 'qb', 'wukr', 'kva', 'cache0', ...idx0, 'core0', 'wuv', 'op0'], items: 0, cache: e576 },
+  { title: 'K 的上投影并进 wq_b', caption: 'MLA 推理时 query 先出 128 维的 $q^C$，再乘 $W^{UK}$ 变成 512 维，这两次矩阵乘本可以合成一个。V4 的 wq_b 就是这样：每头直接出 512 维，和 KV 那一条在同一个空间里点积。$q^R$ 这一步照旧单独加 RoPE。',
+    facts: ['query：每头 512 + 64 维'], show: [...tail, 'qb2', 'qr64', 'kva', 'cache0', ...idx0, 'core0', 'wuv', 'op0'], chg: ['qb2', 'qr64'], items: 1, cur: [0], cache: e576 },
+  { title: 'RoPE 改加在末 64 维', caption: 'query 不再经过 $W^{UK}$，RoPE 就可以直接加在 512 维上，不用再单独存 64 维的 $k^R$。KV 投影只出一条 512 维、末 64 维加 RoPE，query 也只在末 64 维加。cache 从 576 维降到 512 维。',
+    facts: ['576 → 512 维'], show: [...v4q, 'cache1', ...idx0, 'core0', 'wuv', 'op0'], chg: ['qb1', 'qrope', 'kv1', 'cache1'], items: 2, cur: [1], cache: e512 },
+  { title: 'V 的上投影并进 o_proj', caption: 'V 那一侧同理：$W^{UV}$ 和 o_proj 合成一个矩阵，直接从每头 512 维投回 7168。于是同一条 512 维向量既当 K 做点积、又当 V 加权求和，这就是 K = V。',
+    facts: ['K = V'], show: [...v4q, 'cache1', ...idx0, 'core1', 'op1'], del: ['wuv'], chg: ['core1', 'op1'], items: 3, cur: [2], cache: e512 },
+  { title: '输出末 64 维反旋转', caption: 'K = V 有个副作用：V 的末 64 维也加过 RoPE，加权求和的输出就带上了 key 的绝对位置。所以输出的末 64 维再乘 $R_{-t}$，转回相对位置。',
+    facts: ['输出乘 $R_{-t}$'], show: [...v4q, 'cache1', ...idx0, 'core1', 'irope', 'op1'], add: ['irope'], items: 4, cur: [3], cache: e512 },
+  { title: '每 4 个 token 压成一条', caption: '压缩器给每个通道学一套 softmax 权重，把 8 个 token 加权求和成一条，步长 4。相邻两条共用 4 个 token，块边界的信息不会断开。',
+    facts: ['存的条目数 ÷ 4'], show: [...v4q, 'comp', 'cache2', ...idx0, 'core1', 'irope', 'op1'], add: ['comp'], chg: ['cache2'], items: 5, cur: [4], cache: e144 },
+  { title: 'indexer 改在压缩条目上选', caption: 'indexer 的 key 也由它自己的压缩器每 4 个 token 压一条，打分量跟着除以 4。V4-Pro 选 top-1024 条，覆盖 4096 个 token。',
+    facts: ['top-1024 条 = 4096 个 token'], show: [...v4q, 'comp', 'cache2', ...idx3, 'core1', 'irope', 'op1'], chg: ['iqk3', 'icache3', 'topk3'], items: 6, cur: [5], cache: e144 },
+  { title: '最近 128 个 token 走滑窗', caption: '最近 128 个 token 的 KV 不压缩，原样存在滑窗里，和选中的压缩条目拼进同一个 softmax。每个头还有一个可学习的 sink logit，只加在分母上。',
+    facts: ['滑窗 128 + 选中 1024'], show: [...v4q, 'comp', 'cache2', 'swa', ...idx3, 'core4', 'irope', 'op1'], add: ['swa'], chg: ['core4'], items: 8, cur: [6, 7], cache: e144 },
+  { title: '输出投影分 16 组', caption: '每头 512 维，128 个头拼起来是 65536 维，直接投回 7168 的矩阵太大。V4 把它拆成两段：wo_a 分 16 组、每组 4096 → 1024，wo_b 再把 16384 维投回 7168。',
+    facts: ['144 B / token / 层'], show: [...v4q, 'comp', 'cache2', 'swa', ...idx3, 'core4', 'irope', 'op5'], chg: ['op5'], items: 9, cur: [8], cache: e144 },
+];
+const items: OpItem[] = [
+  { k: 'chg', t: 'wq_b：并进 $W^{UK}$，每头直接出 512 维' },
+  { k: 'chg', t: 'RoPE：加在 512 维的末 64 维，不再单存 $k^R$' },
+  { k: 'del', t: '$W^{UV}$：并进 o_proj，K = V' },
+  { k: 'add', t: '反旋转：输出末 64 维乘 $R_{-t}$' },
+  { k: 'add', t: '压缩器：8 个 token 加权成 1 条，步长 4' },
+  { k: 'chg', t: 'indexer：key 也压缩，选 top-1024' },
+  { k: 'add', t: '滑窗：最近 128 个 token 原样保留' },
+  { k: 'add', t: 'sink：每头一个 logit，只加在分母上' },
+  { k: 'chg', t: '分组 o_proj：16 组，每组 4096 → 1024' },
+];
+---
+
+<OpScene id="ds-csa" label="CSA：DeepSeek-V4 让 K = V、每 4 个 token 压成一条、在压缩条目上检索、最近 128 个 token 走滑窗" title="DeepSeek-V4 的 CSA 层" nodes={nodes} edges={edges} frames={frames} items={items} height={432} step={step} caption={caption} />
