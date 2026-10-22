@@ -1,0 +1,149 @@
+---
+/**
+ * 注意力的一步（decode 视角，一个头）：当前 token「上」用自己的 query 去看前文 7 个 token（含自己）的 key、value。
+ * 左栏逐行画 token、key、value、打分、权重；第 3 帧每行的 value 复制一份滑到底部、按权重叠成输出。
+ * 右栏随帧写出三步公式，最后一帧补上多头：32 个头各做一遍、拼成 4096 维再乘 W^O（DeepSeek-LLM-7B 的维度）。
+ * 向量画 4 维示意，格子深浅是分量大小；打分是手写的示意值，权重由它 softmax 得到。传 `step` 固定在某一帧。
+ */
+import StepPlayer from '../figures/StepPlayer.astro';
+import SvgTex from '../figures/SvgTex.astro';
+import type { Step, ElState, Move } from '../figures/StepPlayer.astro';
+import { range, rng, vec, softmax, set } from '../figures/sp';
+interface Props { step?: number; caption?: string }
+const { step, caption } = Astro.props;
+
+const toks = ['小', '猫', '坐', '在', '垫', '子', '上'];
+const T = toks.length;
+const s = [0.0, 0.8, 1.4, 0.9, 2.2, 2.0, 1.2]; // 选成这样，四舍五入后的权重恰好加起来是 1.00
+const w = softmax(s);
+const r = rng(7);
+const q = vec(r, 4), ks = range(T).map(() => vec(r, 4)), vs = range(T).map(() => vec(r, 4));
+const o = range(4).map((c) => vs.reduce((a, v, i) => a + w[i] * v[c], 0));
+const oMax = Math.max(...o);
+
+// 左栏几何
+const RY = (i: number) => 92 + i * 34, CW = 15, CH = 16;
+const KX = 62, VX = 144, SX = 262, BX = 282, BW = 400, OY = 350;
+const cellsAt = (x: number, y: number, v: number[], cls: string, max = 1) =>
+  v.map((a, c) => ({ x: x + c * (CW + 2), y, op: 0.18 + 0.82 * (a / max), cls }));
+
+const ids = { s: range(T).map((i) => `s${i}`), w: range(T).map((i) => `w${i}`), vm: range(T).map((i) => `vm${i}`) };
+const vmMove = (on: boolean): Record<string, Move> =>
+  Object.fromEntries(range(T).map((i) => [`vm${i}`, on ? { y: OY - RY(i) } : {}]));
+const hidden: Record<string, ElState> = { ...set(ids.s, 'hide'), ...set(ids.w, 'hide'), ...set(ids.vm, 'hide'), dots: 'hide', out: 'hide', f1: 'hide', f2: 'hide', f3: 'hide', heads: 'hide' };
+const pct = Math.round((w[4] + w[5]) * 100);
+const steps: Step[] = [
+  { title: '准备 q、k、v', caption: '每个 token 的隐藏向量分别乘三个矩阵，得到 query、key、value。当前 token「上」用自己的 query 去看前文所有 token 的 key 和 value，也包括它自己。',
+    facts: ['1 个 query', '7 对 key、value'], state: { ...hidden } },
+  { title: 'query 和每个 key 打分', caption: '打分是点积再除以 $\\sqrt{d}$，两个向量方向越接近分越高。除以 $\\sqrt{d}$ 是为了让分数的尺度不随维度 d 变大。',
+    facts: ['7 次点积，每次 d 维'], state: { ...hidden, ...set(ids.s, 'on'), dots: 'on', f1: 'on' }, flow: ['dots'] },
+  { title: 'softmax 变成权重', caption: `softmax 先取指数再归一化，权重都是正数，加起来等于 1。分数最高的「垫」「子」拿走了 ${pct}% 的权重。`,
+    facts: ['权重之和 = 1'], state: { ...hidden, ...set(ids.s, 'on'), ...set(ids.w, 'on'), dots: 'dim', f1: 'on', f2: 'on' } },
+  { title: '按权重把 value 加起来', caption: '输出 o 是 7 个 value 的加权平均，和 value 一样是 d 维。一个头的计算到这里就完了。',
+    facts: ['输出：d 维'], state: { ...hidden, ...set(ids.s, 'dim'), ...set(ids.w, 'on'), ...set(ids.vm, 'on'), out: 'on', dots: 'hide', f1: 'on', f2: 'on', f3: 'on' }, move: vmMove(true) },
+  { title: '多头：32 个头各做一遍', caption: '每个头有自己的投影矩阵，所以有自己的 q、k、v，从不同的角度看前文。32 个头的输出拼成 4096 维，再乘输出矩阵 $W^O$。',
+    facts: ['32 头 × 128 维 = 4096 维'], state: { ...hidden, ...set(ids.s, 'dim'), ...set(ids.w, 'on'), ...set(ids.vm, 'on'), out: 'on', f1: 'on', f2: 'on', f3: 'on', heads: 'on' }, move: vmMove(true) },
+];
+// 多头示意：几张错开的卡片代表 32 个头
+const heads = [4, 3, 2, 1, 0];
+---
+
+<StepPlayer id="attn-step" label="注意力的一步：打分、softmax、加权求和，再到多头" steps={steps} step={step} caption={caption}>
+  <div class="sp-panels">
+    <div class="sp-panel">
+      <svg viewBox="0 0 480 390" class="aos" role="img" aria-label="当前 token 的 query 与前文 7 个 token 的 key、value 逐行打分，再按权重求和">
+        <text class="ttl" x="16" y="22">一个头里的注意力：「上」看前文</text>
+        <text class="lab" x="16" y="48">query</text>
+        {cellsAt(KX, 36, q, 'q').map((c) => <rect class:list={['c', c.cls]} x={c.x} y={c.y} width={CW} height={CH} rx="2" opacity={c.op} />)}
+        <text class="note" x={KX + 4 * (CW + 2) + 8} y="48">当前 token「上」的 query</text>
+        <text class="hd" x="16" y="78">token</text>
+        <text class="hd" x={KX} y="78">key</text>
+        <text class="hd" x={VX} y="78">value</text>
+        <text class="hd" x={SX} y="78" text-anchor="end">打分 s</text>
+        <text class="hd" x={BX} y="78">权重 w</text>
+        <g class="dots" data-el="dots">
+          <path d={`M${KX - 8} ${36 + CH} V ${RY(T - 1) + CH / 2}`} />
+          {range(T).map((i) => <path d={`M${KX - 8} ${RY(i) + CH / 2} H ${KX - 2}`} />)}
+        </g>
+        {range(T).map((i) => (
+          <g>
+            <text class:list={['tok', { cur: i === T - 1 }]} x="16" y={RY(i) + 13}>{toks[i]}</text>
+            {cellsAt(KX, RY(i), ks[i], 'k').map((c) => <rect class:list={['c', c.cls]} x={c.x} y={c.y} width={CW} height={CH} rx="2" opacity={c.op} />)}
+            {cellsAt(VX, RY(i), vs[i], 'v').map((c) => <rect class:list={['c', c.cls]} x={c.x} y={c.y} width={CW} height={CH} rx="2" opacity={c.op} />)}
+            <text class="num" x={SX} y={RY(i) + 13} text-anchor="end" data-el={`s${i}`}>{s[i].toFixed(1)}</text>
+            <g data-el={`w${i}`}>
+              <rect class="bar" x={BX} y={RY(i) + 2} width={w[i] * BW} height={CH - 4} rx="2" />
+              <text class="num" x={BX + w[i] * BW + 6} y={RY(i) + 13}>{w[i].toFixed(2)}</text>
+            </g>
+            <g data-el={`vm${i}`} opacity={Math.min(1, 0.25 + 2 * w[i])}>
+              {cellsAt(VX, RY(i), vs[i], 'v').map((c) => <rect class:list={['c', c.cls]} x={c.x} y={c.y} width={CW} height={CH} rx="2" opacity={c.op} />)}
+            </g>
+          </g>
+        ))}
+        <line class="sep" x1="16" y1={OY - 14} x2="464" y2={OY - 14} />
+        <g data-el="out" style="transition-delay:0.45s">
+          <text class="lab" x="16" y={OY + 13}>输出 o</text>
+          {cellsAt(VX, OY, o, 'o', oMax).map((c) => <rect class:list={['c', c.cls]} x={c.x} y={c.y} width={CW} height={CH} rx="2" opacity={c.op} />)}
+          <text class="note" x={VX + 4 * (CW + 2) + 8} y={OY + 13}>= 7 个 value 按权重相加</text>
+        </g>
+      </svg>
+    </div>
+    <div class="sp-panel">
+      <svg viewBox="0 0 480 390" class="aos" role="img" aria-label="三步公式与多头">
+        <defs><marker id="aos-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L10 5 L0 10 z" /></marker></defs>
+        <text class="ttl" x="16" y="22">每一步的公式</text>
+        <g data-el="f1">
+          <text class="stepn" x="16" y="62">1</text>
+          <SvgTex x={40} y={57} align="start" size={15} src="$s_i = q \cdot k_i \,/\, \sqrt{d}$" />
+          <text class="note" x="40" y="84">query 和每个 key 做点积，d 是每个头的维度</text>
+        </g>
+        <g data-el="f2">
+          <text class="stepn" x="16" y="122">2</text>
+          <SvgTex x={40} y={117} align="start" size={15} src="$w_i = e^{s_i} \,/\, \sum_j e^{s_j}$" />
+          <text class="note" x="40" y="144">softmax：权重都是正数，加起来等于 1</text>
+        </g>
+        <g data-el="f3">
+          <text class="stepn" x="16" y="182">3</text>
+          <SvgTex x={40} y={177} align="start" size={15} src="$o = \sum_i w_i\, v_i$" />
+          <text class="note" x="40" y="204">按权重把 value 加起来，o 也是 d 维</text>
+        </g>
+        <g data-el="heads">
+          <line class="sep" x1="16" y1="226" x2="464" y2="226" />
+          <text class="lab" x="16" y="252">多头：每个头有自己的 q、k、v</text>
+          {heads.map((h) => <rect class="head" x={20 + h * 9} y={296 - h * 8} width="120" height="58" rx="6" />)}
+          <text class="note" x="30" y="320">头 1：上面三步</text>
+          <text class="note" x="30" y="338">头 2 … 头 32 同样</text>
+          <path class="arr" d="M182 318 H 204" marker-end="url(#aos-arrow)" />
+          <rect class="box" x="208" y="298" width="118" height="42" rx="6" />
+          <text class="note" x="267" y="315" text-anchor="middle">拼接 32 个 o</text>
+          <text class="note" x="267" y="332" text-anchor="middle">32 × 128 = 4096</text>
+          <path class="arr" d="M326 318 H 348" marker-end="url(#aos-arrow)" />
+          <rect class="box" x="352" y="298" width="112" height="42" rx="6" />
+          <SvgTex x={408} y={319} size={13} src="乘 $W^O$ → 4096" />
+          <SvgTex x={16} y={374} align="start" size={13} color="var(--text-2)" src="$\mathrm{out} = W^O\,[\,o^{(1)};\ o^{(2)};\ \dots;\ o^{(32)}\,]$" />
+        </g>
+      </svg>
+    </div>
+  </div>
+</StepPlayer>
+
+<style>
+  .ttl { fill: var(--text); font-size: 14px; font-weight: 600; }
+  .lab { fill: var(--text); font-size: 12px; font-weight: 600; }
+  .hd { fill: var(--muted); font-size: 11.5px; }
+  .note { fill: var(--text-2); font-size: 12px; }
+  .tok { fill: var(--text); font-size: 14px; }
+  .tok.cur { fill: var(--cat-indigo); font-weight: 700; }
+  .num { fill: var(--text); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .stepn { fill: var(--accent); font-size: 13px; font-weight: 700; }
+  .c.q { fill: var(--cat-indigo); }
+  .c.k { fill: var(--cat-cyan); }
+  .c.v, .c.o { fill: var(--cat-emerald); }
+  .bar { fill: var(--cat-amber); }
+  .dots path { fill: none; stroke: var(--cat-indigo); stroke-width: 1.4; }
+  .sep { stroke: var(--border-2); stroke-width: 1; }
+  .head { fill: var(--bg-2); stroke: var(--cat-indigo); stroke-width: 1.2; }
+  .box { fill: var(--bg-2); stroke: var(--border-2); stroke-width: 1.2; }
+  .arr { fill: none; stroke: var(--text-2); stroke-width: 1.4; }
+  marker path { fill: var(--text-2); }
+</style>

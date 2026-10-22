@@ -1,0 +1,166 @@
+---
+/**
+ * KV cache 与注意力计算量由五个量决定，逐帧砍掉一个。
+ * 左栏是一层的 KV cache：横向每列是一个条目（标准注意力里每个 token 一条），纵向是一条里的数（K、V 各 4 个头），
+ * 后面两块错开的板表示其他层。帧是累积的：KV 头数 4 → 1（行淡出、V 行上移）、K/V 换成一条压缩向量、
+ * 只看 4 个条目（其余淡化）、每 4 列合成 1 列（列平移叠到一起）、后面的层并进来且格子变薄（字节变少）。
+ * 右栏是两个公式和五个量的表：每个量影响缓存还是计算、典型做法。传 `step` 固定在某一帧。
+ */
+import StepPlayer from '../figures/StepPlayer.astro';
+import SvgTex from '../figures/SvgTex.astro';
+import type { Step, ElState, Move } from '../figures/StepPlayer.astro';
+import { range, group, set } from '../figures/sp';
+interface Props { step?: number; caption?: string }
+const { step, caption } = Astro.props;
+
+const C = 12, R = 8, PX = 33, PY = 17, CW = 30, CHh = 14;
+const SX0 = 40, SY0 = 150;
+const colX = (j: number) => SX0 + j * PX, rowY = (r: number) => SY0 + r * PY;
+const slabW = (c: number) => c * PX + 3, slabH = (r: number) => r * PY + 3;
+const BACK = [{ dx: 28, dy: -24 }, { dx: 14, dy: -12 }];
+const sel = [2, 5, 6, 10]; // 第 3 帧选中的 4 个条目
+const selAfter = 1;        // 合并后选中的是第 2 条（第 4–7 列）
+const QX = 300, QY = SY0 + 96;
+
+const cols = range(C), rows = range(R);
+const scale = (c: number, r: number): Move => ({ sx: slabW(c) / slabW(C), sy: slabH(r) / slabH(R), o: 'left top' });
+// 帧 → 板的缩放、列的位置
+const slabMove = (c: number, r: number, merged: boolean): Record<string, Move> => ({
+  bg: scale(c, r), back0: { ...scale(c, r), ...(merged ? { x: -BACK[0].dx, y: -BACK[0].dy } : {}) }, back1: { ...scale(c, r), ...(merged ? { x: -BACK[1].dx, y: -BACK[1].dy } : {}) },
+});
+const mergeMove = Object.fromEntries(cols.map((j) => [`col${j}`, { x: (Math.floor(j / 4) - j) * PX }]));
+const hideKV = (from: number): Record<string, ElState> => set([1, 2, 3, 5, 6, 7].map((r) => `r${r}`).concat(from >= 2 ? ['r0', 'r4'] : []), 'hide');
+const selState = Object.fromEntries(cols.map((j) => [`col${j}`, sel.includes(j) ? 'on' : 'dim'])) as Record<string, ElState>;
+const mergeState = Object.fromEntries(cols.map((j) => [`col${j}`, j % 4 ? 'hide' : Math.floor(j / 4) === selAfter ? 'on' : 'dim'])) as Record<string, ElState>;
+
+const labs = ['xl0', 'xl1', 'kl', 'vl', 'll', 'yl0', 'yl1', 'yl2', 'lay0', 'lay1', 'b0', 'b1', 'q3', 'q4'];
+const L = (on: string[]): Record<string, ElState> => ({ ...set(labs, 'hide'), ...set(on, 'on') });
+const knobs = ['k0', 'k1', 'k2', 'k3', 'k4'];
+const K = (cur: number): Record<string, ElState> => ({ ...Object.fromEntries(knobs.map((k, i) => [k, i <= cur ? 'on' : 'hide'])), ...group('hl', 5, 'hide'), ...(cur >= 0 && cur < 5 ? { [`hl${cur}`]: 'on' } : {}), nh: cur === 0 ? 'on' : 'hide' });
+
+const s1 = { ...hideKV(1) }, s2 = { ...hideKV(2), lat: 'on' as ElState };
+const steps: Step[] = [
+  { title: '两个公式', caption: 'KV cache 等于存的条目数乘每条的大小、层数和每个数的字节数；计算量等于 query 头数乘维度、看的条目数和层数。标准注意力里，存的和看的都是前文全部 t 个 token。',
+    facts: ['$N_{\\mathrm{store}} = N_{\\mathrm{attend}} = t$'],
+    state: { lat: 'hide', ...L(['xl0', 'kl', 'vl', 'yl0', 'lay0', 'b0']), ...K(-1) } },
+  { title: '减少 KV 头数', caption: '几个 query 头共用一组 K、V，cache 按比例变小。计算量看的是 query 头数 $n_h$，所以不变。',
+    facts: ['cache ÷ 4，计算不变'],
+    state: { ...s1, lat: 'hide', ...L(['xl0', 'kl', 'vl', 'yl1', 'lay0', 'b0']), ...K(0) },
+    move: { ...slabMove(C, 2, false), r4: { y: -3 * PY }, vl: { y: -3 * PY } } },
+  { title: '压缩每条的维度', caption: '把 K、V 联合压成一条更短的向量再存，用的时候展开，或者直接在压缩后的空间里算。DeepSeek 的 MLA 属于这一类。',
+    facts: ['每条：2 行 → 1 行'],
+    state: { ...s2, ...L(['xl0', 'll', 'yl2', 'lay0', 'b0']), ...K(1) },
+    move: { ...slabMove(C, 1, false) } },
+  { title: '只看一部分条目', caption: '每个 query 只挑一部分条目做注意力，比如只看最近的一段窗口，或者先打分再选 top-k。存储不变，计算按比例变少。',
+    facts: ['看 12 条 → 4 条', 'cache 不变'],
+    state: { ...s2, ...selState, ...L(['xl0', 'll', 'yl2', 'lay0', 'b0', 'q3']), ...K(2) },
+    move: { ...slabMove(C, 1, false) }, flow: ['q3'] },
+  { title: '少存一些条目', caption: '把相邻 4 个 token 压成一条再存，条目数变成四分之一，存储和计算一起变小。代价是块内的细节被压掉了。',
+    facts: ['存 12 条 → 3 条'],
+    state: { ...s2, ...mergeState, ...L(['xl1', 'll', 'yl2', 'lay0', 'b0', 'q4']), ...K(3) },
+    move: { ...slabMove(3, 1, false), ...mergeMove }, flow: ['q4'] },
+  { title: '减少层数和字节', caption: '相邻几层共用一份 KV，或者每个数从 2 字节的 BF16 换成 FP8、FP4。这两项直接乘在总量上。',
+    facts: ['3 层 → 1 份', '每个数 2 B → 0.5 B'],
+    state: { ...s2, ...mergeState, back0: 'hide', back1: 'hide', ...L(['xl1', 'll', 'yl2', 'lay1', 'b1', 'q4']), ...K(4) },
+    move: { ...slabMove(3, 1, true), ...mergeMove, lat: { sy: 0.25, o: 'left top' } } },
+  { title: '五个量合起来', caption: '五个量是相乘的关系，砍掉哪一个都按比例省，砍了几个就能连乘。DeepSeek 六代注意力的演进，正好是每一代砍掉其中一个。',
+    facts: ['五个量相乘'],
+    state: { ...s2, ...mergeState, back0: 'hide', back1: 'hide', ...L(['xl1', 'll', 'yl2', 'lay1', 'b1']), ...K(5) },
+    move: { ...slabMove(3, 1, true), ...mergeMove, lat: { sy: 0.25, o: 'left top' } } },
+];
+const table = [
+  { sym: '$n_{kv}$', name: 'KV 头数', cache: '✓', flop: '—', how: 'MQA、GQA' },
+  { sym: '$c$', name: '每条的维度', cache: '✓', flop: '✓', how: 'MLA（低秩压缩）' },
+  { sym: '$N_{\\mathrm{attend}}$', name: '看的条目数', cache: '—', flop: '✓', how: '滑动窗口、top-k' },
+  { sym: '$N_{\\mathrm{store}}$', name: '存的条目数', cache: '✓', flop: '✓', how: '相邻 token 合并' },
+  { sym: '$L,\\ b$', name: '层数、字节数', cache: '✓', flop: 'L ✓', how: '跨层共享、FP8 / FP4' },
+];
+const TY = (i: number) => 156 + i * 38;
+---
+
+<StepPlayer id="five-knobs" label="KV cache 与注意力计算量由五个量决定，逐个砍掉" steps={steps} step={step} caption={caption}>
+  <div class="sp-panels">
+    <div class="sp-panel">
+      <svg viewBox="0 0 480 390" class="fk" role="img" aria-label="一层 KV cache 的示意：列是条目，行是每条里的数，后面错开的板是其他层">
+        <text class="ttl" x="16" y="22">一层的 KV cache</text>
+        <text class="sub" x="16" y="42" data-el="yl0">每列是一个条目：K、V 各 4 个头</text>
+        <text class="sub" x="16" y="42" data-el="yl1">每列是一个条目：K、V 各 1 个头</text>
+        <text class="sub" x="16" y="42" data-el="yl2">每列是一个条目：一条压缩向量</text>
+        {BACK.map((b, i) => <rect class="slab back" data-el={`back${i}`} x={SX0 - 3 + b.dx} y={SY0 - 3 + b.dy} width={slabW(C)} height={slabH(R)} rx="4" />)}
+        <text class="sub" x={SX0 + 44} y={SY0 - 34} data-el="lay0">× L 层</text>
+        <text class="sub" x={SX0 + 4 * PX} y={SY0 + 12} data-el="lay1">几层共用这一份</text>
+        <rect class="slab" data-el="bg" x={SX0 - 3} y={SY0 - 3} width={slabW(C)} height={slabH(R)} rx="4" />
+        <text class="kv k" x="16" y={rowY(0) + 12} data-el="kl">K</text>
+        <text class="kv v" x="16" y={rowY(4) + 12} data-el="vl">V</text>
+        <text class="kv l" x="8" y={rowY(0) + 12} data-el="ll">压缩</text>
+        {cols.map((j) => (
+          <g data-el={`col${j}`}>
+            {rows.map((r) => <rect class:list={['c', r < 4 ? 'k' : 'v']} data-el={`r${r}`} x={colX(j)} y={rowY(r)} width={CW} height={CHh} rx="2" />)}
+            <rect class="c l" data-el="lat" x={colX(j)} y={rowY(0)} width={CW} height={CHh} rx="2" />
+          </g>
+        ))}
+        <text class="sub" x={SX0} y={SY0 + 162} data-el="xl0">← 存的条目：每个 token 一条，共 t 条 →</text>
+        <text class="sub" x={SX0} y={SY0 + 162} data-el="xl1">← 每 4 个 token 合成一条，共 t/4 条</text>
+        <g data-el="q3">
+          <circle class="q" cx={QX} cy={QY} r="9" />
+          {sel.map((j) => <path class="qa" d={`M${QX} ${QY - 9} L ${colX(j) + CW / 2} ${SY0 + CHh + 3}`} />)}
+        </g>
+        <g data-el="q4">
+          <circle class="q" cx={QX} cy={QY} r="9" />
+          <path class="qa" d={`M${QX} ${QY - 9} L ${colX(selAfter) + CW / 2} ${SY0 + CHh + 3}`} />
+        </g>
+        <text class="sub" x={QX + 16} y={QY + 4} data-el="q3">query 只看这 4 条</text>
+        <text class="sub" x={QX + 16} y={QY + 4} data-el="q4">query 只看这 1 条</text>
+        <text class="sub" x="16" y="372" data-el="b0">每个数 2 字节（BF16）</text>
+        <text class="sub" x="16" y="372" data-el="b1">每个数 0.5 字节（FP4）</text>
+      </svg>
+    </div>
+    <div class="sp-panel">
+      <svg viewBox="0 0 480 390" class="fk" role="img" aria-label="KV cache 与计算量的公式，以及五个量的作用">
+        <text class="ttl" x="16" y="22">两个公式，五个量</text>
+        <SvgTex x={16} y={52} align="start" size={14} src="$\mathrm{KV\ cache} = N_{\mathrm{store}} \cdot 2\,n_{kv}\,c \cdot L \cdot b$" />
+        <SvgTex x={16} y={84} align="start" size={14} src="$\mathrm{FLOPs} \approx 4\,n_h\,c \cdot N_{\mathrm{attend}} \cdot L$" />
+        <SvgTex x={16} y={110} align="start" size={11.5} color="var(--muted)" src="FLOPs 指生成一个 token、注意力这一项的运算量" />
+        <text class="hd" x="80" y="140">量</text>
+        <text class="hd" x="236" y="140" text-anchor="middle">缓存</text>
+        <text class="hd" x="282" y="140" text-anchor="middle">计算</text>
+        <text class="hd" x="316" y="140">典型做法</text>
+        {table.map((t, i) => (
+          <g>
+            <rect class="hl" data-el={`hl${i}`} x="10" y={TY(i) - 16} width="460" height="30" rx="6" />
+            <g data-el={`k${i}`}>
+              <SvgTex x={20} y={TY(i) - 1} align="start" size={13} src={t.sym} />
+              <text class="nm" x="80" y={TY(i) + 4}>{t.name}</text>
+              <text class:list={['mk', { yes: t.cache === '✓' }]} x="236" y={TY(i) + 4} text-anchor="middle">{t.cache}</text>
+              <text class:list={['mk', { yes: t.flop.includes('✓') }]} x="282" y={TY(i) + 4} text-anchor="middle">{t.flop}</text>
+              <text class="how" x="316" y={TY(i) + 4}>{t.how}</text>
+            </g>
+          </g>
+        ))}
+        <g data-el="nh"><SvgTex x={16} y={364} align="start" size={12} color="var(--cat-rose)" src="缓存里是 $n_{kv}$，计算里是 $n_h$：减少 KV 头数不减少计算" /></g>
+      </svg>
+    </div>
+  </div>
+</StepPlayer>
+
+<style>
+  .ttl { fill: var(--text); font-size: 14px; font-weight: 600; }
+  .sub { fill: var(--text-2); font-size: 12px; }
+  .hd { fill: var(--muted); font-size: 11.5px; }
+  .nm { fill: var(--text); font-size: 12.5px; }
+  .how { fill: var(--text-2); font-size: 12px; }
+  .mk { fill: var(--muted); font-size: 13px; }
+  .mk.yes { fill: var(--cat-emerald); font-weight: 700; }
+  .kv { font-size: 13px; font-weight: 700; }
+  .kv.k { fill: var(--cat-cyan); }
+  .kv.v { fill: var(--cat-emerald); }
+  .kv.l { fill: var(--cat-amber); font-size: 10.5px; }
+  .slab { fill: var(--bg-2); stroke: var(--border-2); stroke-width: 1.2; }
+  .slab.back { fill: color-mix(in srgb, var(--bg-2) 70%, var(--border-2)); }
+  .c.k { fill: var(--cat-cyan); }
+  .c.v { fill: var(--cat-emerald); }
+  .c.l { fill: var(--cat-amber); }
+  .q { fill: var(--cat-indigo); }
+  .qa { fill: none; stroke: var(--cat-indigo); stroke-width: 1.4; }
+  .hl { fill: color-mix(in srgb, var(--accent) 12%, transparent); stroke: var(--accent); stroke-width: 1.2; }
+</style>

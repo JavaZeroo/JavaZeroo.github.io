@@ -1,0 +1,101 @@
+---
+title: "注意力与 KV cache：生成一个 token 的开销由五个量决定"
+pubDate: 2026-10-22 10:00:00
+description: "从注意力的一步讲起：query 和 key 打分、softmax、按权重加 value。decode 时为什么要把 K、V 缓存下来，缓存又为什么让生成卡在显存带宽上。最后把 KV cache 和注意力计算量写成五个量相乘，后来各种注意力变体砍的就是这五个量。"
+categories:
+  - "📝学习"
+tags:
+  - "大模型"
+  - "注意力"
+  - "推理"
+series: llm
+part: "架构"
+order: 1
+draft: false
+---
+
+import AttnOneStep from '../../components/llm/AttnOneStep.astro';
+import KvCacheWhy from '../../components/llm/KvCacheWhy.astro';
+import FiveKnobs from '../../components/llm/FiveKnobs.astro';
+
+这一篇讲注意力最基本的计算，一直讲到 KV cache 有多大、decode 为什么慢。例子用 DeepSeek-LLM-7B：30 层，每层 32 个头，每个头 128 维，结构就是标准的 Llama。后面讲 GQA、MLA 和各种稀疏注意力时，都会回到本篇最后的两个公式。
+
+## 注意力的一步：打分、softmax、按权重求和
+
+语言模型生成下一个 token 时，要用到前文的信息。注意力就是这一步：当前位置按「和前文每个位置有多相关」，把前文的信息加权汇总过来。
+
+每个 token 在每一层都有一个隐藏向量 $h$（7B 里是 4096 维）。它分别乘三个矩阵 $W^Q$、$W^K$、$W^V$，得到 query、key、value 三个向量：query 用来提问，key 用来被匹配，value 是被取走的内容。当前位置 $t$ 的计算分三步：
+
+$$
+s_i = \frac{q_t \cdot k_i}{\sqrt{d}}, \qquad
+w_i = \frac{e^{s_i}}{\sum_{j \le t} e^{s_j}}, \qquad
+o_t = \sum_{i \le t} w_i\, v_i .
+\tag{1}
+$$
+
+下标 $i \le t$ 表示只看前文和自己，这叫因果注意力。除以 $\sqrt{d}$ 是因为：两个 $d$ 维向量的分量如果都是均值 0、方差 1，点积的方差是 $d$，不缩放的话 $d$ 越大分数越极端，softmax 几乎只剩最大的那一项（Vaswani 等人 2017 年的论文 §3.2.1）。
+
+<AttnOneStep caption="注意力的一步（一个头）。左边逐行是前文的 token 和它们的 key、value；右边随着步骤写出公式 (1) 的三项。最后一帧是多头。" />
+
+一个头只有 $d = 128$ 维，表达能力有限，所以每层并排放 $n_h = 32$ 个头。每个头有自己的投影矩阵，从不同的角度看前文；32 个头的输出拼起来是 $32 \times 128 = 4096$ 维，再乘输出矩阵 $W^O$ 回到隐藏维度。这种结构叫多头注意力（MHA）。
+
+## decode 要缓存 K、V，于是卡在显存带宽上
+
+生成文本时模型一次只产出一个 token，这个阶段叫 decode。第 $t$ 步要算公式 (1)，需要前文全部 $t$ 个位置的 $k_i$、$v_i$。
+
+$k_i$、$v_i$ 由位置 $i$ 的隐藏向量算出来。因果注意力下，位置 $i$ 的隐藏向量只依赖它自己和它之前的 token，后面来了新 token 也不会变。所以 $k_i$、$v_i$ 算过一次就可以存下来，以后每一步直接读。这份缓存就是 KV cache。
+
+<KvCacheWhy caption="不缓存时，第 t 步要把 t 个位置的 k、v 全部重算；缓存以后每步只算新 token 的那一对。代价是 cache 随长度增长，而且每一步都要整个读一遍。" />
+
+缓存把投影的次数从 $n(n+1)/2$ 降到 $n$，代价是显存。每个 token 在每一层存 K、V 两份，每份是 $n_{kv}$ 个头、每头 $d$ 个数：
+
+$$
+\text{KV cache / token} = 2 \cdot n_{kv} \cdot d \cdot L \cdot b .
+\tag{2}
+$$
+
+$n_{kv}$ 是 KV 头数，在 MHA 里它等于 query 头数 $n_h$。$L$ 是层数，$b$ 是每个数的字节数。代入 7B 的 $n_{kv} = 32$、$d = 128$、$L = 30$、BF16 的 $b = 2$，每个 token 是 480 KiB。一条 4K 长的请求是 1.9 GiB，同时服务 32 条就是 60 GiB，是 7B 模型权重（约 13 GiB）的四倍多。显存能放下多少 cache，决定了一张卡能同时服务多少请求。
+
+cache 还决定了 decode 的速度。每生成一个 token，每一层都要把整个 cache 从显存读一遍。对一个缓存位置，读入的字节和做的运算分别是：
+
+$$
+\text{字节} = 2\, n_{kv}\, d\, b, \qquad
+\text{FLOPs} = \underbrace{2\, n_h d}_{q \cdot k} + \underbrace{2\, n_h d}_{w\, v} = 4\, n_h d,
+\qquad
+\frac{\text{FLOPs}}{\text{字节}} = \frac{2\, n_h}{n_{kv}\, b} .
+\tag{3}
+$$
+
+MHA 里 $n_h = n_{kv}$，BF16 下这个比值是 1：每读 1 字节只做 1 次运算。H100 的稠密 BF16 算力是 989 TFLOPS，显存带宽 3.35 TB/s，每读 1 字节能做 295 次运算（数字取自 FlashAttention-3 论文 §2.2、§3.1）。所以 decode 时注意力的算力绝大部分闲着，一步要多久基本由要读多少字节决定。
+
+这个比值里也没有 batch 大小。每个请求有自己的 cache，加大 batch 只是把同样的读取重复 $B$ 遍。权重是所有请求共用的，加大 batch 能摊薄读权重的开销，却摊不薄读 cache 的开销。
+
+## KV cache 和计算量由五个量相乘
+
+cache 的大小决定一张卡能放多少请求、每一步要读多少字节；计算量决定上下文很长时注意力本身有多贵。把两者写全，看看有哪些量可以动。
+
+公式 (2) 默认每个 token 存一条、条目的维度就是头维 $d$。把这两点也写成变量：每层存 $N_{\text{store}}$ 个条目，每条每个头 $c$ 维，每个 query 实际看 $N_{\text{attend}}$ 个条目，就得到
+
+$$
+\text{KV cache} = N_{\text{store}} \cdot 2\, n_{kv}\, c \cdot L \cdot b ,
+\tag{4}
+$$
+
+$$
+\text{注意力 FLOPs / token} \approx 4\, n_h\, c \cdot N_{\text{attend}} \cdot L .
+\tag{5}
+$$
+
+标准注意力里 $c = d$，$N_{\text{store}} = N_{\text{attend}} = t$，即前文的全部 token。
+
+<FiveKnobs caption="五个量逐个砍。左边是一层的 KV cache，每一帧在上一帧的基础上再砍一个量；右边标出每个量影响缓存还是计算，以及典型的做法。" />
+
+逐个看这五个量：
+
+- **KV 头数 $n_{kv}$**：几个 query 头共用一组 K、V。MQA（Shazeer 2019）让所有头共用 1 组，GQA（Ainslie 等 2023）折中成几组。它只出现在公式 (4) 里，计算量看的是 $n_h$，所以只省缓存、不省计算。
+- **每条的维度 $c$**：把 K、V 压成更短的向量再存，比如 DeepSeek-V2 的 MLA。
+- **看的条目数 $N_{\text{attend}}$**：每个 query 只看一部分条目，比如只看最近的一段窗口，或者先打分再选 top-k。只出现在公式 (5) 里，所以只省计算、不省缓存。
+- **存的条目数 $N_{\text{store}}$**：把相邻几个 token 压成一条再存。存的少了，能看的也就少了，两边一起省。
+- **层数 $L$ 和字节数 $b$**：相邻几层共用一份 KV（跨层注意力，Brandon 等 2024），或者把 KV 量化成 FP8、FP4。
+
+五个量是相乘的关系，砍掉哪一个都按比例省，几个一起砍就能连乘。[DeepSeek 注意力结构对比](/2026/09/23/deepseek-attention-structures/)按时间顺序看 DeepSeek 的六代模型：从 V1 到 V4.1，每一代正好砍掉其中一个量，同样放 1M 上下文，KV cache 从 380 GiB 降到不到 1 GiB。

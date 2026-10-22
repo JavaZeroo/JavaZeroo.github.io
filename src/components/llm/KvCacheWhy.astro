@@ -1,0 +1,127 @@
+---
+/**
+ * 为什么要缓存 K、V，以及缓存带来的代价（decode 视角）。
+ * 左栏是三角形网格：第 t 行是 decode 的第 t 步，格子 (t, p) 表示这一步要用位置 p 的 k、v。
+ * 不缓存时整个三角形每步都重算（rose），缓存后只有对角线是新算的（indigo），其余从 cache 读（amber）。
+ * 右栏是 DeepSeek-LLM-7B 的账：每 token 480 KiB（2 × 32 头 × 128 维 × 30 层 × 2 B），
+ * 32 条 4K 请求 60 GiB 对比权重约 13 GiB；最后一帧是算术强度：MHA decode 的注意力每读 1 字节做 1 次运算，
+ * H100 的算力 / 带宽 = 989 TFLOPS / 3.35 TB/s ≈ 295。传 `step` 固定在某一帧。
+ */
+import StepPlayer from '../figures/StepPlayer.astro';
+import SvgTex from '../figures/SvgTex.astro';
+import type { Step, ElState } from '../figures/StepPlayer.astro';
+import { range, group } from '../figures/sp';
+interface Props { step?: number; caption?: string }
+const { step, caption } = Astro.props;
+
+const N = 8, HL = 5; // 8 步；第 6 步（下标 5）做例子
+const GX = (p: number) => 96 + p * 40, GY = (t: number) => 66 + t * 31, W = 34, H = 24;
+const rows = range(N);
+// 右栏的条：线性刻度，60 GiB 对应 300
+const BX = 120, BS = 5;
+const bars = [
+  { t: '1 条 × 4K', v: 1.875, lab: '1.9 GiB' },
+  { t: '32 条 × 4K', v: 60, lab: '60 GiB' },
+];
+const WEIGHT = 13;
+
+const none: Record<string, ElState> = { ...group('re', N, 'hide'), ...group('rd', N, 'hide'), ...group('nw', N, 'hide'), hl: 'hide', cnt0: 'hide', cnt1: 'hide', acct: 'hide', ai: 'hide', readlab: 'hide' };
+const steps: Step[] = [
+  { title: '第 t 步要前面所有的 k、v', caption: 'decode 一次生成一个 token。第 6 步处理第 6 个 token，它的 query 要和位置 1 到 6 的 key、value 做注意力。',
+    facts: ['第 t 步：用到 t 对 k、v'], state: { ...none, hl: 'on' } },
+  { title: '不缓存：每一步重算', caption: 'k、v 只由本位置的 token 算出，算过一次就不会再变。不缓存就要每一步把前面的全部重算，n 步一共 $n(n+1)/2$ 次投影。',
+    facts: ['8 步：36 次投影'], state: { ...none, ...group('re', N, 'on'), cnt0: 'on' } },
+  { title: '缓存：每步只算新 token', caption: '把算好的 k、v 存下来，每一步只算新 token 的那一对，追加到末尾，其余从缓存里读。这份缓存就是 KV cache。',
+    facts: ['8 步：36 → 8 次投影'], state: { ...none, ...group('rd', N, 'on'), ...group('nw', N, 'on'), cnt1: 'on' } },
+  { title: '代价：cache 随长度增长', caption: '每个 token 每层存 2 × 32 × 128 个数，30 层共 480 KiB。32 条 4K 长的请求就是 60 GiB，是 7B 权重的四倍多。',
+    facts: ['480 KiB / token', '32 条 × 4K：60 GiB'], state: { ...none, ...group('rd', N, 'on'), ...group('nw', N, 'on'), cnt1: 'on', acct: 'on', readlab: 'on' } },
+  { title: 'decode 卡在显存带宽上', caption: '每一步都要把整个 cache 从显存读一遍，而每读 1 字节只做 1 次运算。H100 每读 1 字节能做 295 次，算力大多闲着，一步多久由要读多少字节决定。',
+    facts: ['注意力：1 次运算 / 字节', 'H100：295 次运算 / 字节'], state: { ...none, ...group('rd', N, 'on'), ...group('nw', N, 'on'), cnt1: 'on', acct: 'dim', readlab: 'on', ai: 'on' } },
+];
+---
+
+<StepPlayer id="kv-why" label="为什么要缓存 K 和 V，以及缓存的代价" steps={steps} step={step} caption={caption}>
+  <div class="sp-panels">
+    <div class="sp-panel">
+      <svg viewBox="0 0 480 390" class="kvw" role="img" aria-label="三角形网格：每一步要用到前面所有位置的 k、v">
+        <text class="ttl" x="16" y="22">每一步要用哪些位置的 k、v</text>
+        <text class="hd" x={GX(0)} y="54">位置 1</text>
+        <text class="hd" x={GX(N - 1) + W} y="54" text-anchor="end">位置 8</text>
+        <rect class="hl" data-el="hl" x={GX(0) - 6} y={GY(HL) - 4} width={GX(HL) + W - GX(0) + 12} height={H + 8} rx="6" />
+        {rows.map((t) => (
+          <g>
+            <text class="lab" x="16" y={GY(t) + 16}>第 {t + 1} 步</text>
+            {range(t + 1).map((p) => <rect class="cell" x={GX(p)} y={GY(t)} width={W} height={H} rx="4" />)}
+            <g data-el={`re${t}`} style={`transition-delay:${t * 50}ms`}>
+              {range(t + 1).map((p) => <rect class="re" x={GX(p) + 3} y={GY(t) + 3} width={W - 6} height={H - 6} rx="3" />)}
+            </g>
+            <g data-el={`rd${t}`} style={`transition-delay:${t * 50}ms`}>
+              {range(t).map((p) => <rect class="rd" x={GX(p) + 3} y={GY(t) + 3} width={W - 6} height={H - 6} rx="3" />)}
+            </g>
+            <g data-el={`nw${t}`} style={`transition-delay:${t * 50}ms`}>
+              <rect class="nw" x={GX(t) + 3} y={GY(t) + 3} width={W - 6} height={H - 6} rx="3" />
+            </g>
+          </g>
+        ))}
+        <g class="legend">
+          <rect class="re" x="16" y="324" width="14" height="12" rx="2" data-el="cnt0" />
+          <text class="note" x="36" y="334" data-el="cnt0">现算的 k、v：1 + 2 + … + 8 = 36 次</text>
+          <g data-el="cnt1">
+            <rect class="nw" x="16" y="324" width="14" height="12" rx="2" />
+            <text class="note" x="36" y="334">新算的 k、v：每步 1 次，共 8 次</text>
+            <rect class="rd" x="16" y="346" width="14" height="12" rx="2" />
+            <text class="note" x="36" y="356">从 KV cache 读</text>
+          </g>
+          <text class="note em" x="16" y="380" data-el="readlab">每一步都要把这一行，也就是整个 cache，读一遍</text>
+        </g>
+      </svg>
+    </div>
+    <div class="sp-panel">
+      <svg viewBox="0 0 480 390" class="kvw" role="img" aria-label="DeepSeek-LLM-7B 的 KV cache 大小与 decode 的算术强度">
+        <text class="ttl" x="16" y="22">KV cache 有多大：DeepSeek-LLM-7B</text>
+        <g data-el="acct">
+          <SvgTex x={16} y={56} align="start" size={14} src="每 token：$2 \times 32 \times 128 \times 30 \times 2\,\mathrm{B} = 480\ \mathrm{KiB}$" />
+          <text class="hd" x="16" y="82">K 和 V · 32 个头 · 每头 128 维 · 30 层 · BF16 每个数 2 字节</text>
+          {bars.map((b, i) => (
+            <g>
+              <text class="lab" x="16" y={118 + i * 34}>{b.t}</text>
+              <rect class="kv" x={BX} y={104 + i * 34} width={Math.max(2, b.v * BS)} height="20" rx="3" />
+              <text class="num" x={Math.max(BX + b.v * BS, BX + WEIGHT * BS) + 6} y={118 + i * 34}>{b.lab}</text>
+            </g>
+          ))}
+          <line class="wline" x1={BX + WEIGHT * BS} y1="96" x2={BX + WEIGHT * BS} y2="166" />
+          <text class="hd" x={BX + WEIGHT * BS + 5} y="180">权重约 13 GiB</text>
+        </g>
+        <g data-el="ai">
+          <line class="sep" x1="16" y1="204" x2="464" y2="204" />
+          <text class="lab" x="16" y="230">每从显存读 1 字节，做几次运算</text>
+          <text class="hd" x="16" y="258">H100 的算力 ÷ 带宽</text>
+          <rect class="hw" x="16" y="266" width="400" height="20" rx="3" />
+          <text class="num" x="422" y="281">295</text>
+          <text class="hd" x="16" y="314">decode 的注意力（MHA）</text>
+          <rect class="kv" x="16" y="322" width="2.5" height="20" rx="1" />
+          <text class="num" x="24" y="337">1</text>
+          <SvgTex x={16} y={370} align="start" size={13} color="var(--text-2)" src="一步的时间 $\approx$ 要读的字节数 ÷ 显存带宽" />
+        </g>
+      </svg>
+    </div>
+  </div>
+</StepPlayer>
+
+<style>
+  .ttl { fill: var(--text); font-size: 14px; font-weight: 600; }
+  .lab { fill: var(--text); font-size: 12px; }
+  .hd { fill: var(--muted); font-size: 11.5px; }
+  .note { fill: var(--text-2); font-size: 12px; }
+  .note.em { fill: var(--text); font-weight: 600; }
+  .num { fill: var(--text); font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .cell { fill: none; stroke: var(--border-2); stroke-width: 1; }
+  .re { fill: var(--cat-rose); }
+  .rd { fill: color-mix(in srgb, var(--cat-amber) 75%, var(--bg-2)); }
+  .nw { fill: var(--cat-indigo); }
+  .hl { fill: color-mix(in srgb, var(--cat-indigo) 10%, transparent); stroke: var(--cat-indigo); stroke-width: 1.4; stroke-dasharray: 4 3; }
+  .kv { fill: color-mix(in srgb, var(--cat-amber) 80%, var(--bg-2)); }
+  .hw { fill: color-mix(in srgb, var(--cat-indigo) 55%, var(--bg-2)); }
+  .wline { stroke: var(--cat-rose); stroke-width: 1.6; stroke-dasharray: 4 3; }
+  .sep { stroke: var(--border-2); stroke-width: 1; }
+</style>
