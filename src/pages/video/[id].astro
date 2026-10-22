@@ -1,0 +1,87 @@
+---
+/**
+ * 视频渲染用的场景页（1920×1080，深色）：一页放一个 StepPlayer，控件和图下说明藏掉，留步骤标题和计数。
+ * 章节名、步骤序号、字幕、片头片尾的文字都由 video/render.mjs 注入。只在 `VIDEO=1` 时构建，平时站点里没有这些页。
+ */
+import 'katex/dist/katex.min.css';
+import '../../styles/global.css';
+import AttnOneStep from '../../components/llm/AttnOneStep.astro';
+import KvCacheWhy from '../../components/llm/KvCacheWhy.astro';
+import FiveKnobs from '../../components/llm/FiveKnobs.astro';
+import MhaOps from '../../components/dsattn/MhaOps.astro';
+import GqaOps from '../../components/dsattn/GqaOps.astro';
+import MlaOps from '../../components/dsattn/MlaOps.astro';
+import DsaOps from '../../components/dsattn/DsaOps.astro';
+import CsaOps from '../../components/dsattn/CsaOps.astro';
+import HcaOps from '../../components/dsattn/HcaOps.astro';
+import Csa2Evolution from '../../components/v41/Csa2Evolution.astro';
+import KvHero from '../../components/dsattn/KvHero.astro';
+
+const scenes: Record<string, any> = {
+  attn: AttnOneStep, kv: KvCacheWhy, knobs: FiveKnobs, mha: MhaOps, gqa: GqaOps, mla: MlaOps,
+  dsa: DsaOps, csa: CsaOps, hca: HcaOps, csa2: Csa2Evolution, hero: KvHero,
+};
+export function getStaticPaths() {
+  if (process.env.VIDEO !== '1') return [];
+  return ['card', 'attn', 'kv', 'knobs', 'mha', 'gqa', 'mla', 'dsa', 'csa', 'hca', 'csa2', 'hero'].map((id) => ({ params: { id } }));
+}
+const { id } = Astro.params;
+const Scene = scenes[id!];
+---
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="robots" content="noindex" />
+    <title>video · {id}</title>
+  </head>
+  <body class="vid">
+    {Scene ? (
+      <>
+        <header class="v-head"><p class="v-ch" id="ch" /><p class="v-brand">JavaZero · blog.javazero.top</p></header>
+        <p class="v-sn" id="sn" />
+        <main class="v-stage"><Scene /></main>
+      </>
+    ) : (
+      <main class="v-card">
+        <p class="v-by" id="c-by" />
+        <h1 id="c-title" />
+        <p class="v-csub" id="c-sub" />
+      </main>
+    )}
+    <p class="v-sub" id="sub" />
+  </body>
+</html>
+
+<style is:global>
+  html { font-size: 22px; background: var(--bg); }
+  body.vid { margin: 0; width: 1920px; height: 1080px; overflow: hidden; position: relative; background: var(--bg); color: var(--text); font-family: var(--font-sans); }
+  .vid .v-head { position: absolute; top: 34px; left: 80px; right: 80px; display: flex; justify-content: space-between; align-items: baseline; }
+  .vid .v-head p { margin: 0; }
+  .vid .v-ch { font-size: 34px; font-weight: 700; letter-spacing: 0.02em; }
+  .vid .v-brand { font-size: 20px; color: var(--muted); }
+  .vid .v-sn { position: absolute; top: 96px; left: 80px; margin: 0; font-size: 20px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .vid .v-stage { position: absolute; top: 122px; left: 80px; right: 80px; height: 800px; }
+  /* 播放器：去掉框和控件，标题放在场景上方，计数放在标题右边 */
+  .vid .stepplayer { margin: 0; padding: 0; border: none; background: transparent; display: grid; grid-template-columns: auto 1fr; grid-template-areas: 'cap facts' 'scene scene'; align-items: center; column-gap: 24px; row-gap: 18px; }
+  .vid .stepplayer .scene { grid-area: scene; }
+  .vid .stepplayer .cap { grid-area: cap; margin: 0; min-height: 0; font-size: 30px; }
+  .vid .stepplayer .cap b { margin: 0; }
+  .vid .stepplayer .cap span, .vid .stepplayer .ctl, .vid .stepplayer figcaption { display: none; }
+  .vid .stepplayer .facts { grid-area: facts; margin: 0; font-size: 22px; }
+  .vid .stepplayer .facts li { padding: 4px 16px; }
+  .vid .stepplayer .sp-panels { flex-wrap: nowrap; justify-content: center; gap: 40px; }
+  .vid .stepplayer .scene svg { width: auto; max-width: 100%; height: 700px; margin: 0 auto; }
+  .vid .stepplayer .sp-panel { flex: 0 1 auto; }
+  .vid .stepplayer .ops-graph { flex: 0 0 auto; }
+  .vid .stepplayer .ops-list { flex: 0 1 680px; font-size: 26px; align-self: stretch; }
+  .vid .stepplayer .ops-list .ol-sub { font-size: 20px; }
+  .vid .stepplayer .ops-list .ol-c p { font-size: 22px; }
+  .vid .v-sub { position: absolute; left: 0; right: 0; bottom: 44px; margin: 0 auto; width: max-content; max-width: 1600px; padding: 8px 28px; border-radius: 10px; font-size: 42px; line-height: 1.35; color: #fff; background: rgb(0 0 0 / 0.62); text-align: center; }
+  .vid .v-sub:empty { display: none; }
+  /* 片头片尾 */
+  .vid .v-card { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 28px; text-align: center; }
+  .vid .v-card h1 { margin: 0; font-size: 96px; font-weight: 800; letter-spacing: 0.02em; background: var(--grad); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  .vid .v-card .v-csub { margin: 0; font-size: 36px; color: var(--text-2); }
+  .vid .v-card .v-by { margin: 0; font-size: 30px; color: var(--muted); letter-spacing: 0.2em; }
+</style>
