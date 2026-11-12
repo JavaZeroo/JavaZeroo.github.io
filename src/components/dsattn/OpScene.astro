@@ -32,9 +32,9 @@ export interface OpItem { k: 'add' | 'chg' | 'del' | 'note'; t: string }
 interface Props {
   id: string; label: string; title: string; listTitle?: string;
   nodes: OpNode[]; edges: OpEdge[]; frames: OpFrame[]; items: OpItem[];
-  height: number; step?: number; caption?: string;
+  height: number; width?: number; fontScale?: number; step?: number; caption?: string;
 }
-const { id, label, title, listTitle = '和上一代比，改了什么', nodes, edges, frames, items, height, step, caption } = Astro.props;
+const { id, label, title, listTitle = '和上一代比，改了什么', nodes, edges, frames, items, height, width = 500, fontScale = 1, step, caption } = Astro.props;
 
 const H0 = 40;
 const full = nodes.map((n) => ({ ...n, h: n.h ?? H0 }));
@@ -95,12 +95,12 @@ const tex = (s: string) => s.includes('$');
 <StepPlayer id={id} label={label} steps={steps} step={step} caption={caption}>
   <div class="sp-panels">
     <div class="sp-panel ops-graph">
-      <svg viewBox={`0 0 500 ${height}`} class="ops" role="img" aria-label={label}>
+      <svg viewBox={`0 0 ${width} ${height}`} class="ops" role="img" aria-label={label} style={`--op-title:${12 * fontScale}px;--op-sub:${10.5 * fontScale}px`}>
         <defs><marker id={`${id}-ar`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L10 5 L0 10 z" /></marker></defs>
         {edges.map((e, ei) => (
           <g class="edge" data-el={`e${ei}`} style={yd(byId[e.to].y)}>
             <path d={route(e)} pathLength="1" marker-end={`url(#${id}-ar)`} />
-            {e.label && <SvgTex x={e.lx ?? 0} y={e.ly ?? 0} align="start" size={10} color="var(--muted)" src={e.label} />}
+            {e.label && <SvgTex x={e.lx ?? 0} y={e.ly ?? 0} align="start" size={10 * fontScale} color="var(--muted)" src={e.label} />}
           </g>
         ))}
         {order.map((n) => {
@@ -111,10 +111,10 @@ const tex = (s: string) => s.includes('$');
               <g class:list={['node', n.kind ?? 'op', { mono: n.mono }]} data-el={n.id}>
                 <rect x={n.x} y={n.y} width={n.w} height={n.h} rx="7" />
                 {tex(n.t)
-                  ? <SvgTex x={c.cx} y={ty} size={12} weight={600} src={n.t} />
+                  ? <SvgTex x={c.cx} y={ty} size={12 * fontScale} weight={600} src={n.t} />
                   : <text class="nt" x={c.cx} y={ty + 4.3} text-anchor="middle">{n.t}</text>}
                 {n.s && (tex(n.s)
-                  ? <SvgTex x={c.cx} y={sy} size={10.5} color="var(--text-2)" src={n.s} />
+                  ? <SvgTex x={c.cx} y={sy} size={10.5 * fontScale} color="var(--text-2)" src={n.s} />
                   : <text class="ns" x={c.cx} y={sy + 3.8} text-anchor="middle">{n.s}</text>)}
               </g>
               {(['add', 'chg', 'del'] as const).map((k) => (
@@ -166,9 +166,9 @@ const tex = (s: string) => s.includes('$');
   .ops .node.cache rect { stroke-dasharray: 5 3; }
   .ops .node.idx { --c: var(--cat-rose); }
   .ops .node.core rect { fill: color-mix(in srgb, var(--cat-indigo) 20%, var(--bg-2)); stroke: var(--cat-indigo); stroke-width: 1.7; }
-  .ops .nt { fill: var(--text); font-size: 12px; font-weight: 600; }
+  .ops .nt { fill: var(--text); font-size: var(--op-title, 12px); font-weight: 600; }
   .ops .mono .nt { font-family: var(--font-mono); font-weight: 600; }
-  .ops .ns { fill: var(--text-2); font-size: 10.5px; }
+  .ops .ns { fill: var(--text-2); font-size: var(--op-sub, 10.5px); }
   .ops .mark { --m: var(--cat-emerald); }
   .ops .mark.chg { --m: var(--cat-amber); }
   .ops .mark.del { --m: var(--cat-rose); }
