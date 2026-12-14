@@ -4,8 +4,8 @@
 > 写法与那三个连载相同：每篇对应报告的一个小节，开头放总图并高亮本篇模块，公式从问题推出来，数字对回 config 或论文的表。
 > **这个连载讲的是「Qwen4 架构」，不是某一个模型**：报告写的是 Qwen3.8-Flash-Next（125B-A6B，2026-08，架构预览），开源落地的是 Qwen4-35B-A3B（35B-A3B，2026-12-04）。两档共用一套算子（transformers 里 `qwen4_moe` 直接继承 `qwen4_exp`），所以正文以报告为主线，每篇末尾用一小节给出 Qwen4 那一档的对应数字。
 >
-> 精读笔记在 `drafts/qwen4/refs/`：[`sources.md`](refs/sources.md)（一手资料与**没拿到的东西**）、[`arch-overview.md`](refs/arch-overview.md)（两档字段对照、参数账、缓存账）、[`gdn-hybrid.md`](refs/gdn-hybrid.md)、[`qsa.md`](refs/qsa.md)、[`gated-residual.md`](refs/gated-residual.md)、[`ngram-ple.md`](refs/ngram-ple.md)、[`train-recipe.md`](refs/train-recipe.md)。
-> 一手快照：`refs/paper-2608.30320.txt`（报告正文）、`refs/configs/`（两档 config）、`refs/cards/`（两张 model card + HF blog）、`refs/code/`（transformers 的 `qwen4_exp` 实现与 `qwen4_moe` 的 modular）。
+> 精读笔记在 `drafts/qwen4/refs/`：[`sources.md`](refs/sources.md)（一手资料与**没拿到的东西**）、[`arch-overview.md`](refs/arch-overview.md)（两档字段对照、参数账、缓存账）、[`gdn-hybrid.md`](refs/gdn-hybrid.md)、[`qsa.md`](refs/qsa.md)、[`gated-residual.md`](refs/gated-residual.md)、[`ngram-ple.md`](refs/ngram-ple.md)、[`train-recipe.md`](refs/train-recipe.md)、[`checkpoint-audit.md`](refs/checkpoint-audit.md)（直接读权重头核出的 MTP / n-gram / GR 形状）、[`open-scores.md`](refs/open-scores.md)（官方分数转录与官方口径）。
+> 一手快照：`refs/paper-2608.30320.txt`（报告正文）、`refs/paper-2602.06079-canzona.txt`（Canzona）、`refs/configs/`（两档 config + 上一代旗舰 `Qwen3.8-2.4T-A95B`）、`refs/cards/`（两张 model card + HF blog + `QwenLM/Qwen4` 与 FlashQLA 的 README）、`refs/code/`（transformers 的 `qwen4_exp` 实现、`qwen4_moe` 的 modular、MTP 张量清单）、`refs/figures/official-architecture.png`（官方架构图）。
 
 ## 0. 结论：8 篇，按报告的小节切
 
@@ -26,9 +26,9 @@
 ## 1. 每篇要点
 
 ### 0 总览
-- 开篇先把「哪个模型」说清楚：报告的对象是 Qwen3.8-Flash-Next，开源的是 Qwen4-35B-A3B，Qwen4-Max 只有二手数字（2.4T / 71B 激活 / 328B n-gram，**写的时候必须人工核 qwen.ai 的 blog，抓不到正文**）。
+- 开篇先把「哪个模型」说清楚：报告的对象是 Qwen3.8-Flash-Next，开源的是 Qwen4-35B-A3B，Qwen4-Max 的 2.4T / 71B 激活 / 328B n-gram 来自官方 blog 但页面抓不到正文（证据链见 `refs/sources.md`），正文里要写成「官方这么说、我没能亲自打开那一页」。官方 README [GH4] 明说开源档与 Max 同架构同训练方法，这句可以直接引。
 - 四件事各一句：3 : 1 的 GDN–QSA 混合、四条残差流上的 GR、第 2 层的 n-gram 查表、Muon + 重拟合的超参。每句后面点到对应篇。
-- 总图：四条残差流穿过 48 层，GDN ×3 + QSA ×1 一组，第 2 层挂 n-gram 表（画在显存外），右侧 MTP 一层。
+- 总图：四条残差流穿过 48 层，GDN ×3 + QSA ×1 一组，第 2 层挂 n-gram 表（画在显存外），右侧 MTP 一层。画之前对着 `refs/figures/official-architecture.png`（官方图）核一遍结构：每层有**两对** GR 读写（注意力一对、MoE 一对），LM head 前还有一次 GR Read，n-gram 层只挂在第 2 层。我们的图要比它多出三样：残差四条流的宽度、n-gram 表在主机内存、QSA 的选块。
 - 三笔账（全部来自 `arch-overview.md`，标「补」）：参数 125.4B 的分项、1M 上下文 KV 约 25 GB、GDN 状态 113 MB / 序列。**「激活 6B 还是 3.8B」的口径差**放在这里讲清楚（算不算 embedding 与输出头）。
 - 效果：[P Tab. 11] 的基座对照——14 项赢 8 项、输的最多差 2.6 分，而激活参数与训练 token 各 1/3、FLOPs 约 1/9。
 - 方法论那条主线也在这篇立起来：报告把每个候选改动放在「loss + 下游、训练/prefill/decode 成本、对最优超参与稳定性的影响」三个轴上评，四个「只看预训练会做错决定」的例子分散在后面各篇。
@@ -90,10 +90,13 @@
 - 两档字段逐项对照（`arch-overview.md` §1 的表直接搬）：48→40 层、2560→2048、512→256 专家、10→8 路由、640→512 中间维、GR rank 320→256、n-gram 2000 万→1000 万行、原生上下文 262,144→1,048,576。
 - **indexer 的四个数一点没动**（4 query 头 / 1 key 头 / 预算 2048 / 压缩比 4），MRoPE 的三个数也没动。这是「架构定型」的最好证据。
 - 参数与激活的口径差：card 的 3B vs [HB] 的 3.8B，差在 embedding 与输出头（补，附复算）。
+- 官方分数（`refs/open-scores.md`，12 项全部转录）：对预览版六胜六负，**赢面输尖**——DeepSWE +3.1、HealthBench +12.6，但 FrontierCode −11.0、GPQA −4.8、AA-Briefcase −81 Elo；对上一代同代稠密 27B 十胜一平一负。评测设置官方没给，要注明。
+- 和上一代旗舰的对照表（`refs/open-scores.md` §4，来自 [cfg38]）：3 : 1 的混合比例是上一代就定的，Qwen4 换的是那 1 层的内容、残差的形状、外挂的记忆和原生上下文。这张表适合放在第 7 篇开头或第 0 篇。
+- MTP 的参数量按权重文件复算是 2.607B / 0.859B，card 的 4B / 2B 把共享的 embedding 与输出头也算进去了（`refs/checkpoint-audit.md` §2）。这正好和「激活 3B vs 3.8B」的口径差是**反过来**的，两处要一起讲。
 - 许可与形态：Flash-Next 是 `qwen-community-1.0`，Qwen4-35B-A3B 是 Apache-2.0；HF 上 Qwen4 目前只有 35B-A3B 与它的 FP8 两个仓库，27B / Flash / Plus 没有。
 - 推理生态：vLLM / SGLang 的 `qwen4` 镜像、MTP 投机解码的 `index_share_for_mtp_iteration`、`--qsa-indexer-dtype fp8_e4m3`、oMLX 把 PLE offload 到 SSD、llama.cpp 的 MTP draft。[HB] 的 H200 吞吐数字标明是 HF 自测。
 - `reasoning_effort` 的四档（xhigh / high / low / off）与默认值在两档上的差别（Flash-Next 示例是 xhigh，Qwen4 默认 high）。
-- 结尾留一个开放问题：Qwen4-Max 的 2.4T / 71B 若属实，是同一套结构直接放大的（层数、专家数、n-gram 表都按比例涨），还是另有改动——**现在无法判断，不要猜**。
+- 结尾留一个开放问题：官方 [GH4] 已经说开源档与 Qwen4-Max「shares the architecture and training techniques」，所以**结构同源**基本可定；真正不知道的是各项规模怎么放大（层数、专家数、n-gram 表、混合比例是否仍是 3 : 1）——**这部分不要猜**。
 
 ## 2. 和别的专栏的边界
 
@@ -101,11 +104,20 @@
 - **视觉塔归多模态专栏（series `mm`）**：两档的 `vision_config` 完全一样（27 层 / 1152 / patch 16 / 2×2 合并 / `deepstack_visual_indexes: []`），这些属于 Qwen 视觉谱系，放 `mm-landscape` 与 `mm-connector`，本连载只在总览里一句话提「视觉侧沿用 Qwen3.5 的形状」。
 - **交叉引用的四篇**：K3 第 1/2 篇（delta rule）、K3 第 4 篇（AttnRes）、V4 第 2 篇（lightning indexer）、V4.1 第 4/5 篇（mHC、Engram）。写的时候按 `pubDate` 拼 `/YYYY/MM/DD/<文件名>/`，日期见 [`refs/sources.md`](refs/sources.md) 末表。
 
-## 3. 动笔前要补的
+## 3. 动笔前要补的（2026-12-14 第二轮补完）
 
-1. **人工打开 qwen.ai 的两篇 blog**（Flash-Next 与 Qwen4-Max）核对 Qwen4-Max 的结构数字。页面是前端渲染，curl 与 WebFetch 都只拿得到标题，这是目前最大的窟窿。
-2. `Qwen4-35B-A3B` 的 `score.png` 里的官方分数读不出来，需要人工看图或找可引用的来源；否则第 7 篇不放分数。
-3. FlashQLA 仓库（<https://github.com/QwenLM/FlashQLA>）没核，第 1 篇要引 2–3× 的话先看一眼 benchmark 怎么测的。
-4. Canzona 的论文（Wang et al. 2026a）没存，第 6 篇只按报告里的描述讲，不展开。
-5. MTP 那一层的参数量（4B / 2B）没复算，config 里只有 `mtp_num_hidden_layers: 1`。
-6. 站内 `drafts/mm/survey/landscape-2026.md` 的 Qwen 谱系行停在 2026-10（Qwen3.8-Flash-Next 只有两句、Qwen4 还没发），那份是多模态专栏的快照，**由那边的 `mm-landscape` 篇负责更新**，本连载只在第 7 篇做横向定位，不去改它。
+原来的六条里有四条已经关掉，下面标明怎么关的、剩下什么。
+
+| # | 原问题 | 现状 |
+|---|---|---|
+| 1 | qwen.ai 的两篇 blog 正文抓不到 | **部分解决**。Flash-Next 那篇的主要口径由官方 README [GH4] 覆盖（125B / 51B / 6B、1M 上下文、1/9 训练成本、与 Max 同架构）。Max 那篇仍没抓到，但证据链补到四条（见 `refs/sources.md`），写的时候按「官方博客这么写、页面是前端渲染打不开」处理即可，不再是拦路的窟窿 |
+| 2 | `score.png` 读不出分数 | **已解决**。图下下来读完，12 项分数转录在 `refs/open-scores.md`，附对预览版、对 27B、对 Inkling2 Mini 的差值 |
+| 3 | FlashQLA 没核 | **已解决**。README、论文 arXiv:2611.32039 和仓库里的两份 benchmark 结果都核了（存在 `refs/code/benchmark_*_H200*.txt`），加速比口径与测法改写进 `refs/gdn-hybrid.md`（前向 1.7–3.1×、反向最高 4.4×，基线是 FLA Triton；表里的头数是 TP 后每卡的） |
+| 4 | Canzona 论文没存 | **已解决**。arXiv:2602.06079，正文抽成 `refs/paper-2602.06079-canzona.txt`，要点写进 `refs/train-recipe.md`（1.57× 端到端、5.8× 优化器步，实验在 Qwen3 上） |
+| 5 | MTP 参数量没复算 | **已解决**。读权重头算出 2.607B / 0.859B，card 的 4B / 2B 含共享 embedding 与输出头，见 `refs/checkpoint-audit.md` §2 |
+| 6 | mm 的谱系快照停在 2026-10 | **不归本连载**，仍由 `mm-landscape` 负责。只有一条要转告：Flash-Next 的发布日期按官方 README 是 **2026-08-26**，mm 的时间线写的是 08-24 |
+
+还剩下的：
+
+1. **评测设置**：官方 12 项分数没写 `reasoning_effort` 档位、采样参数、是否多次平均。第 7 篇引分数时必须带上这一句。
+2. **视觉塔的权重数值**：形状已经核过（333 个张量一一对应，只差 merger 最后一层投影的输出维，见 `refs/checkpoint-audit.md` §5.5），但没比对数值——那要下载两份 0.45B 的张量。本连载只在总览里一句话带过，到此为止够用。

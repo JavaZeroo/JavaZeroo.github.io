@@ -103,6 +103,8 @@ QSA 层才有 KV cache，GDN 层只有固定大小的状态。按 BF16 存：
 
 ## 5. 官方给的分数（可读的那部分）
 
+> 补记（2026-12-14）：Qwen4-35B-A3B 的 `score.png` 已经读出来了，12 项分数转录在 `open-scores.md`，下面这节只保留 Flash-Next 的部分。
+
 [CF] 的 model card 表（Qwen3.8-Flash-Next / Qwen3.8-27B / Qwen3.7-Plus / DeepSeek-V4-Flash-0731 / Claude-Opus-4.6）：参数 125B / 27B / 397B / 284B，激活 6B / 27B / 17B / 13B。分数：DeepSWE 1.1 58.7 / 42.2 / 16.5 / 54.4；SWE-bench Pro 62.5 / 61.7 / 55.8 / 56.0 / 53.4；SWE-bench Multilingual 81.0 / 73.8 / 75.8 / – / 77.5；CoWorkBench 73.9 / 70.7 / 65.1 / 45.1 / 68.2；JobBench 55.7 / 33.4 / 27.6 / 41.3 / 36.6；IFBench 81.3 / 79.5 / 79.1 / 79.2 / 62.5；GPQA Diamond 91.7 / 89.2 / 90.3 / 90.8 / 91.3；HLE 35.9 / 30.8 / 34.7 / 33.8 / 40.0；LiveCodeBench v6 91.9 / 90.3 / 89.6 / 90.6 / 88.8。视觉侧：ClawEval-MM pass@3 64.4、OSWorld 2.0 19.4 / 52.3、Vision2Web 64.0、LVBench 76.6、MathVision 90.6（无工具）/ 95.7（带工具）。
 
 [P Tab. 11] 是**基座**对照（Qwen3.8-Flash-Next-Base / Qwen3.8-27B-Base / Qwen3.7-Plus-Base，125B-A6B / 27B / 397B-A17B）：MMLU 90.36 / 87.51 / 90.43；MMLU-Redux 90.68 / 87.26 / 91.47；MMLU-Pro 73.23 / 68.60 / 70.90；SuperGPQA 51.36 / 44.86 / 48.42；BBH 90.87 / 89.56 / 89.41；GPQA 51.42 / 45.01 / 51.52；GSM8K 93.29 / 93.18 / 92.95；MATH 72.78 / 60.54 / 74.38；EvalPlus 78.76 / 76.05 / 78.06；MultiPL-E 79.09 / 74.50 / 81.68；SWEBench-Pretrain 50.99 / 41.66 / 49.24；MGSM 89.33 / 86.37 / 85.42；MMMLU 84.86 / 79.74 / 84.53；INCLUDE 78.40 / 74.37 / 78.90。即 14 项里赢 8 项、输的 6 项最多差 2.6 分，而激活参数、训练 token 各是 1/3，训练 FLOPs 约 1/9。
@@ -111,7 +113,7 @@ QSA 层才有 KV cache，GDN 层只有固定大小的状态。按 BF16 存：
 
 ## 6. 还没核实的
 
-- Qwen4-Max 的 2.4T / 71B 激活 / 328B n-gram / 1M 上下文（2026-11-16，云端）：只有二手出处，见 `sources.md`。
+- Qwen4-Max 的 2.4T / 71B 激活 / 328B n-gram / 1M 上下文（2026-11-16，云端）：仍然没有我亲手抓到的一手页面，但证据链已经补到四条（含上一代旗舰 `Qwen3.8-2.4T-A95B` 的公开 config 佐证 95B → 71B 的 −25%），见 `sources.md` 与 `open-scores.md` §4。
 - [HB] 给的吞吐（H200 单卡 BF16 + MTP：vLLM 约 330 tok/s 单请求、2660 tok/s @64 并发；SGLang 约 260 / 2180）是 HF 自己测的，没有官方复现脚本。
-- Qwen3.8-Flash-Next 的 MTP 是 4B、Qwen4 是 2B，但 config 里只有 `mtp_num_hidden_layers: 1`，参数量我没复算（MTP 层含一份 embedding 投影，口径不明）。
-- 视觉塔是不是和 Qwen3.5 / 3.8 的其他档同权重：两档 `vision_config` 的字段完全一样（27 层、1152、patch 16），但没有权重比对。
+- ~~MTP 的参数量没复算~~：已解决。直接读权重文件的头，MTP 模块本体是 **2.6072B / 0.8586B**；card 的 4B / 2B 多出来的部分恰好等于词表 embedding 加输出头（1.2714B / 1.0171B）。完整张量清单与推论见 `checkpoint-audit.md` §2。
+- ~~视觉塔是不是同一座~~：形状层面已核。两档各 333 个 `visual.*` 张量名字一一对应，只有 `merger.linear_fc2` 的输出维不同（2048 / 2560，即各自的语言侧宽度），见 `checkpoint-audit.md` §5.5。权重**数值**仍未比对。

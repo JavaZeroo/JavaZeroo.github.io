@@ -85,6 +85,6 @@
 
 ## 5. 存疑
 
-- Canzona 的细节在另一篇（Wang et al. 2026a），本仓库没有存。
+- Canzona 的细节在 [CZ]（arXiv:2602.06079，KAUST + 阿里，2026-02-09 preprint），正文已抽成 `paper-2602.06079-canzona.txt`。要点：矩阵型优化器（Shampoo / Muon / SOAP）要求整块更新，与 Megatron 的 ZeRO-1 分片和 TP 切分冲突；Canzona 把「逻辑上归谁算」与「物理上存在哪」解耦，DP 侧用 $\alpha$-balanced 静态划分（整块参数分配，保住 ZeRO-1 的 bucket 几何），TP 侧用异步 Micro-Group 流水把碎片更新批起来、把重建通信藏掉。在 Qwen3 系列（最大 32B）、256 卡上端到端迭代快 **1.57×**，优化器步延迟降 **5.8×**；FLOPs 不均衡从 3.24× 降到 1.43×、显存不均衡从 2.46× 降到 1.11×。注意它的实验是 Qwen3，不是本连载这代。
 - Tab. 10 的 156B-A7B 和正文「48 层」对得上，但这个模型是不是 Flash-Next 的等比缩小版没说。
 - 压力测试里「2× / 3× / 4× 最优学习率」的最优值本身是哪条 scaling law 给的（旧的还是新的），论文没写清。

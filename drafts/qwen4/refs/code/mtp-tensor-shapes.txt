@@ -1,0 +1,69 @@
+# MTP 模块张量清单（从 HF 仓库的 safetensors 头读出，BF16）
+
+## Qwen3.8-Flash-Next
+mtp.fc_embedding.weight                                                  BF16   [2560, 2560]                   6.554M
+mtp.fc_hidden.weight                                                     BF16   [2560, 2560]                   6.554M
+mtp.hyper_connection_mixer.hc_norm.weight                                BF16   [10240]                        0.010M
+mtp.hyper_connection_mixer.input_mix_weight_down.weight                  BF16   [320, 10240]                   3.277M
+mtp.hyper_connection_mixer.input_mix_weight_up.weight                    BF16   [10240, 320]                   3.277M
+mtp.layers.0.attn_hyper_connection.block_inject_weight.weight            BF16   [4, 10240]                     0.041M
+mtp.layers.0.attn_hyper_connection.hc_norm.weight                        BF16   [10240]                        0.010M
+mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight          BF16   [320, 10240]                   3.277M
+mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight            BF16   [10240, 320]                   3.277M
+mtp.layers.0.mlp.experts.down_proj                                       BF16   [512, 2560, 640]             838.861M
+mtp.layers.0.mlp.experts.gate_up_proj                                    BF16   [512, 1280, 2560]           1677.722M
+mtp.layers.0.mlp.gate.weight                                             BF16   [512, 2560]                    1.311M
+mtp.layers.0.mlp.shared_expert.down_proj.weight                          BF16   [2560, 640]                    1.638M
+mtp.layers.0.mlp.shared_expert.gate_proj.weight                          BF16   [640, 2560]                    1.638M
+mtp.layers.0.mlp.shared_expert.up_proj.weight                            BF16   [640, 2560]                    1.638M
+mtp.layers.0.mlp.shared_expert_gate.weight                               BF16   [1, 2560]                      0.003M
+mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight             BF16   [4, 10240]                     0.041M
+mtp.layers.0.mlp_hyper_connection.hc_norm.weight                         BF16   [10240]                        0.010M
+mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight           BF16   [320, 10240]                   3.277M
+mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight             BF16   [10240, 320]                   3.277M
+mtp.layers.0.self_attn.indexer.index_qk_proj.weight                      BF16   [640, 2560]                    1.638M
+mtp.layers.0.self_attn.indexer.k_layernorm.weight                        BF16   [128]                          0.000M
+mtp.layers.0.self_attn.indexer.q_layernorm.weight                        BF16   [128]                          0.000M
+mtp.layers.0.self_attn.k_norm.weight                                     BF16   [256]                          0.000M
+mtp.layers.0.self_attn.k_proj.weight                                     BF16   [512, 2560]                    1.311M
+mtp.layers.0.self_attn.o_proj.weight                                     BF16   [2560, 6144]                  15.729M
+mtp.layers.0.self_attn.q_norm.weight                                     BF16   [256]                          0.000M
+mtp.layers.0.self_attn.q_proj.weight                                     BF16   [12288, 2560]                 31.457M
+mtp.layers.0.self_attn.v_proj.weight                                     BF16   [512, 2560]                    1.311M
+mtp.pre_fc_norm_embedding.weight                                         BF16   [2560]                         0.003M
+mtp.pre_fc_norm_hidden.weight                                            BF16   [10240]                        0.010M
+--- Qwen/Qwen3.8-Flash-Next [mtp]: 31 tensors, 2.6072B params
+
+## Qwen4-35B-A3B
+mtp.fc_embedding.weight                                                  BF16   [2048, 2048]                   4.194M
+mtp.fc_hidden.weight                                                     BF16   [2048, 2048]                   4.194M
+mtp.hyper_connection_mixer.hc_norm.weight                                BF16   [8192]                         0.008M
+mtp.hyper_connection_mixer.input_mix_weight_down.weight                  BF16   [256, 8192]                    2.097M
+mtp.hyper_connection_mixer.input_mix_weight_up.weight                    BF16   [8192, 256]                    2.097M
+mtp.layers.0.attn_hyper_connection.block_inject_weight.weight            BF16   [4, 8192]                      0.033M
+mtp.layers.0.attn_hyper_connection.hc_norm.weight                        BF16   [8192]                         0.008M
+mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight          BF16   [256, 8192]                    2.097M
+mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight            BF16   [8192, 256]                    2.097M
+mtp.layers.0.mlp.experts.down_proj                                       BF16   [256, 2048, 512]             268.435M
+mtp.layers.0.mlp.experts.gate_up_proj                                    BF16   [256, 1024, 2048]            536.871M
+mtp.layers.0.mlp.gate.weight                                             BF16   [256, 2048]                    0.524M
+mtp.layers.0.mlp.shared_expert.down_proj.weight                          BF16   [2048, 512]                    1.049M
+mtp.layers.0.mlp.shared_expert.gate_proj.weight                          BF16   [512, 2048]                    1.049M
+mtp.layers.0.mlp.shared_expert.up_proj.weight                            BF16   [512, 2048]                    1.049M
+mtp.layers.0.mlp.shared_expert_gate.weight                               BF16   [1, 2048]                      0.002M
+mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight             BF16   [4, 8192]                      0.033M
+mtp.layers.0.mlp_hyper_connection.hc_norm.weight                         BF16   [8192]                         0.008M
+mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight           BF16   [256, 8192]                    2.097M
+mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight             BF16   [8192, 256]                    2.097M
+mtp.layers.0.self_attn.indexer.index_qk_proj.weight                      BF16   [640, 2048]                    1.311M
+mtp.layers.0.self_attn.indexer.k_layernorm.weight                        BF16   [128]                          0.000M
+mtp.layers.0.self_attn.indexer.q_layernorm.weight                        BF16   [128]                          0.000M
+mtp.layers.0.self_attn.k_norm.weight                                     BF16   [256]                          0.000M
+mtp.layers.0.self_attn.k_proj.weight                                     BF16   [512, 2048]                    1.049M
+mtp.layers.0.self_attn.o_proj.weight                                     BF16   [2048, 4096]                   8.389M
+mtp.layers.0.self_attn.q_norm.weight                                     BF16   [256]                          0.000M
+mtp.layers.0.self_attn.q_proj.weight                                     BF16   [8192, 2048]                  16.777M
+mtp.layers.0.self_attn.v_proj.weight                                     BF16   [512, 2048]                    1.049M
+mtp.pre_fc_norm_embedding.weight                                         BF16   [2048]                         0.002M
+mtp.pre_fc_norm_hidden.weight                                            BF16   [8192]                         0.008M
+--- Qwen/Qwen4-35B-A3B [mtp]: 31 tensors, 0.8586B params

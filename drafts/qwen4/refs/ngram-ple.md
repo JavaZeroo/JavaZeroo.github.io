@@ -71,6 +71,7 @@ loss 在 10%–25% 处最低（和前人报的 sweet spot 一致），但**域�
 - **每头维度** = `ple_embed_dim` / 16：Flash-Next 160、Qwen4 128。16 头拼起来正好 `ple_embed_dim`（= hidden size）。
 - **不跨 EOS**：`_shift_right_ignore_eos` 用 `cummax` 找上一个 EOS 的位置，段首不足的位置补 EOS；packed 序列再用 `seq_idx` 切一刀。即句子开头不会哈希到上一个样本的尾巴。
 - **解码时怎么记住前两个 token**：把前 $n-1$ 个 token id 当成一种 conv state 存进 cache（`state_idx=2`，注释直说这是个 trick）。所以带 PLE 的模型每层有 3 种 conv 状态（GDN 的短卷积、PLE 的卷积、n-gram 的 token 上下文），`number_of_conv_states = 3`。
+- **分片形状已核**（[ckpt]）：表在 checkpoint 里是 128 个 `ngram_embedding.shard_{i}.weight`，每片 `[2500012, 160]`（Flash-Next）/ `[1250028, 128]`（Qwen4），合计 51.200B / 20.480B，和 card 的 51B / 20B 对上；切的是行（dim 0），所以张量并行才要按 dim 1 切。层号在张量名里是零基的 `layers.1`，即第 2 层。详见 `checkpoint-audit.md` §3。
 - **表可以不在显存里**：`forward` 里显式取 `self.ngram_embedding.weight.device`，允许这张表被 `device_map` 整个排除（主机内存甚至磁盘）；`base_model_tp_plan` 的注释写明这张表约 45B 参数 / 90 GiB，按 dim 1 切分以避开 checkpoint 在 dim 0 的分片。[HB] 还提到 oMLX 支持把 PLE offload 到 SSD。
 
 ## 4. 融合：门控 + 空洞卷积（只有代码里有）

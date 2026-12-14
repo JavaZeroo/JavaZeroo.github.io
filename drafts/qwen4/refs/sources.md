@@ -9,14 +9,19 @@
 | [C4] | Qwen4-35B-A3B model card | HF 仓库 2026-12-14 取，卡内注明 2026/12/07 换过 MTP 模块（主干权重未动） | `cards/card-qwen4-35b-a3b.md` | <https://huggingface.co/Qwen/Qwen4-35B-A3B/raw/main/README.md>。license apache-2.0 |
 | [HB] | Hugging Face blog *Welcome Qwen 4: Cutting-edge intelligence on-device* | 2026-12-04 | `cards/hf-blog-welcome-qwen4.md` | <https://raw.githubusercontent.com/huggingface/blog/main/qwen4.md>。HF 员工与 Qwen 团队合写，架构段的措辞和 model card 不完全一致（见 `arch-overview.md` §4） |
 | [cfg] | 两档的 `config.json` | 2026-12-14 取 | `configs/Qwen_Qwen3.8-Flash-Next.json`、`configs/Qwen_Qwen4-35B-A3B.json` | `https://huggingface.co/<repo>/raw/main/config.json` |
+| [GH4] | `QwenLM/Qwen4` 仓库 README | 2026-12-14 取 | `cards/github-QwenLM-Qwen4-README.md` | <https://raw.githubusercontent.com/QwenLM/Qwen4/main/README.md>。**qwen.ai 的 blog 抓不到正文时，这是唯一能直接抓到的一手官方页面**；里面有 Flash-Next 的 125B / 51B / 6B 口径、1M 上下文、1/9 训练成本，以及「开源档与 Qwen4-Max 同架构」的原话 |
+| [ckpt] | 两档的 `model.safetensors.index.json` 与各分片的 safetensors 头 | 2026-12-14 取 | `code/mtp-tensor-shapes.txt`、方法见 `checkpoint-audit.md` | 两次 HTTP Range 请求读出张量名与形状，不下载权重。MTP、n-gram 表、GR 的真实形状以这里为准 |
+| [cfg38] | 上一代旗舰 `Qwen3.8-2.4T-A95B` 的 `config.json` | 2026-12-14 取 | `configs/Qwen_Qwen3.8-2.4T-A95B.json` | <https://huggingface.co/Qwen/Qwen3.8-2.4T-A95B/raw/main/config.json>。`qwen3_5_moe_text`，92 层 / 8192 / 512 选 10 / 3:1 GDN+全注意力 / 262K，用作「Qwen4 之前长什么样」的对照 |
+| [FQ] | FlashQLA 仓库 README 与论文 | README 2026-12-14 取；论文 arXiv:2611.32039，2026-11-24 | `cards/github-QwenLM-FlashQLA-README.md` | <https://github.com/QwenLM/FlashQLA>、<https://arxiv.org/abs/2611.32039>。GDN kernel 的加速比以这两处为准 |
+| [CZ] | Canzona 论文 | arXiv:2602.06079，preprint 2026-02-09 | `paper-2602.06079-canzona.txt`（pypdf 抽的 27 页） | <https://arxiv.org/abs/2602.06079>。KAUST + 阿里，第 6 篇讲优化器分片时引 |
 | [T] | transformers 实现 | `main` 分支 2026-12-14 取 | `code/modeling_qwen4_exp.py`、`code/modular_qwen4_moe.py`、`code/configuration_qwen4_moe.py` | `huggingface/transformers` 的 `src/transformers/models/qwen4_exp/`（Flash-Next，`model_type: qwen4_exp`）与 `qwen4_moe/`（Qwen4，`model_type: qwen4_moe`）。`qwen4_moe` 的 modular 直接继承 `qwen4_exp`，两档共用一套算子 |
 
 ## 没拿到的
 
-- **qwen.ai 的两篇 blog 正文**：`qwen.ai/blog?id=qwen3.8-flash-next` 和 `?id=qwen4-max` 都是前端渲染，curl 和 WebFetch 只拿到 `<title>`（90 KB HTML 里 grep 不到 `2.4T`、`Gated DeltaNet` 等任何正文词）。引用 blog 的说法前要人工打开页面核对。
+- **qwen.ai 的两篇 blog 正文**：`qwen.ai/blog?id=qwen3.8-flash-next` 和 `?id=qwen4-max` 都是前端渲染，curl 只拿到 `<title>`（90 KB HTML 里 grep 不到 `2.4T`、`Gated DeltaNet` 等任何正文词），2026-12-03 的 Wayback 快照同样只有标题。页面内容由前端调 `/api/v2/article/` 取，没有去试那个接口。**替代品**：官方 README [GH4] 覆盖了 Flash-Next blog 的主要口径；Max 那篇没有替代品。
 - **Qwen4 的技术报告**：没有。[C4] 只引 [P]，说 Qwen4 「built on the same architecture and training techniques」。
-- **Qwen4-Max 的结构数字**（2.4T 总参 / 71B 激活 / 328B n-gram / 1M 上下文，2026-11-16 发布、只有云端 API）：全部来自搜索引擎转述的 qwen.ai blog 与第三方博客，**没有一手页面佐证**，写进文章前必须人工核。Wikipedia 另有一个「Qwen3.8-Max，2.4T，约 95B 激活」的说法，与 71B 冲突。
-- **官方 benchmark 表**：[C4] 的分数是一张 `score.png`，读不出数字；[CF] 的分数在 model card 的 HTML 表里，可读（见 `arch-overview.md` §5）。
+- **Qwen4-Max 的结构数字**（2.4T 总参 / 71B 激活 / 328B n-gram / 1M 上下文，2026-11-16 发布、只有云端 API）：仍然**没有我亲手抓到的一手页面**。现在的证据链是三条：①搜索引擎索引到的 qwen.ai blog 原文含「2.4T backbone parameters, 71B activated per token, an additional 328B N-gram Embedding parameters」；②多家第三方报道一致，并称激活量比上一代降 25%；③上一代旗舰确实叫 `Qwen3.8-2.4T-A95B`（[cfg38] 是公开 config），95B → 71B 正好是 −25%，原先以为冲突的「95B」其实说的是上一代。④[GH4] 官方说开源档与 Max **同架构同训练方法**。写进文章时按「官方博客这么写，但页面抓不到，建议读者自行打开」处理。
+- ~~**官方 benchmark 表**~~：已解决。`score.png` 下下来直接读图，12 项分数全部转录在 `open-scores.md`；[CF] 的分数在 model card 的 HTML 表里（见 `arch-overview.md` §5）。
 - **Qwen4 的其他开源档**：HF 上 `Qwen` 组织里 Qwen4 只有 `Qwen4-35B-A3B` 与 `Qwen4-35B-A3B-FP8` 两个仓库（均为 Image-Text-to-Text）。`Qwen/Qwen4-27B`、`Qwen/Qwen4-35B-A3B-Instruct` 的 `config.json` 返回 401，即不存在或未公开。第三方账号下的 Qwen4-27B 仓库是占位。
 
 ## 相关前作（站内已写，本连载只引用）

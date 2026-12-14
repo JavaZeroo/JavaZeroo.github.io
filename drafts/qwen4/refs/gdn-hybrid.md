@@ -50,7 +50,19 @@ GDN 混合在 9 项里赢全注意力 8 项、赢 SWA 混合 7 项，拿下 7 �
 
 ## 3. kernel
 
-GDN 的 kernel 用 **FlashQLA**（TileLang 写的融合线性注意力库）：多种设置下相对 FLA 的 Triton kernel **前向快 2–3×、反向约 2×**。开源在 <https://github.com/QwenLM/FlashQLA>（仓库内容没核）。
+GDN 的 kernel 用 **FlashQLA**（TileLang 写的融合线性注意力库）。[P] 只说「2–3×」，仓库和论文 [FQ] 给的是准确口径：相对 **FLA 的 Triton kernel**，单张 Hopper / Blackwell 上**前向 1.7–3.1×、反向最高 4.4×**；8 卡、上下文到 1M 时，Dual CP 相对 FLA KCP **前向最高 4.8×、前反向合计 4.4×**。机制是三件事：按 GDN 门的指数衰减性质自动开卡内上下文并行、卡间/卡内两级 CP 共享 summary 计算、把前反向的代数形式改写以省 Tensor Core 与 SFU。自 v0.1.2 起它也是 `flash-linear-attention` 里 GDN 的后端。
+
+**它是怎么测的**（[FQ] 仓库里的 `benchmark/benchmark_results_H200.txt`、`benchmark_cp_results_H200x8.txt`，已存进 `code/`）：H200，torch 2.8.0+cu128、fla 0.5.1、tilelang 0.1.12，warmup 10 / 重复 100 次 / CUDA graph，头维 $d=128$；表里的头数是**张量并行后每张卡的**头数，所以要按 TP 度数换算。离本连载最近的一行是 `Qwen3.8 Max / Qwen3.5 397B TP4`（每卡 4 个 QK 头、16 个 V 头）：
+
+| 形状 | FlashQLA | FLA | 倍数 |
+|---|---|---|---|
+| 单条 32768 | 0.530 ms | 1.360 ms | 2.57× |
+| 单条 8192 | 0.176 ms | 0.345 ms | 1.96× |
+| 单条 4096 | 0.125 ms | 0.180 ms | 1.43× |
+| 8192 × 4 条 | 0.339 ms | 1.025 ms | 3.03× |
+| 4096 × 8 条 | 0.281 ms | 1.034 ms | 3.69× |
+
+**读法**：序列越长、条数越多，省得越多；4K 以下只剩 1.4× 左右。反向抽样的几行在 2.0–2.7×（README 说最高 4.4×，那是别的形状）。8 卡 1M 上下文的那张表里，`h16/64 GQA` 一行前向从 FLA KCP 的 26.175 ms 降到 8.610 ms，3.04×。引用时要带形状，不要只说「快 3 倍」。
 
 ## 4. 代价账（补）
 
@@ -62,4 +74,4 @@ GDN 的 kernel 用 **FlashQLA**（TileLang 写的融合线性注意力库）：�
 
 - 1/4 这个比例没有消融（只有「混合 vs 全注意力 vs SWA 混合」的三选一）。Tab. 1 的两个混合变体都是 1/4。
 - `linear_num_value_heads` 比 `linear_num_key_heads` 多出来的倍数（3× / 2×）论文没解释。
-- FlashQLA 的 2–3× 是哪些形状、哪张卡上测的，论文没给表。
+- FlashQLA 的加速比在 [FQ] 里有口径（基线 FLA Triton / FLA KCP、单卡 Hopper 或 Blackwell、8 卡 1M），但具体形状与 batch 要看论文正文的表，本仓库只存了 README 与摘要。

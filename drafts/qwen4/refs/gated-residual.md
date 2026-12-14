@@ -110,6 +110,10 @@ hidden_states = hyper_input + injection.flatten(-2)                  # 式 (34)
 - 模型级还有一个 `hyper_connection_mixer`（`use_combine=False`，只有读没有写），对应 [P §3.3] 说的「把残差读和 LM head 前的最终归一化融成一个门控读」。
 - `base_model_tp_plan` 把 `input_mix_weight_down` 标成 `rowwise_split_input`，`base_model_fsdp_plan` 对 `hyper_connection_mixer` 标 `keep_full_weight`。
 
+## 2.9 形状核对（[ckpt]）
+
+权重文件里 GR 的四个张量（Qwen4 / Flash-Next）：`input_mix_weight_down [256, 8192]` / `[320, 10240]`、`input_mix_weight_up [8192, 256]` / `[10240, 320]`、`hc_norm [8192]` / `[10240]`、`block_inject_weight [4, 8192]` / `[4, 10240]`。即读门是在**加宽后的** $4d$ 上做 $4d \to r \to 4d$ 的低秩逐通道映射（$r$ = `hc_lowrank`），写门第一维就是 4、每条支路一个标量——式 (29)–(34) 的两种粒度在权重里能直接看到。`hyper_connection_mixer` 是独立模块，主干 LM head 前一份、MTP 入口一份。详见 `checkpoint-audit.md` §4。
+
 ## 3. 四条支路被用在哪（[P §2.2] 的路径分解）
 
 没有支路混合，每条支路就是过去各 block 输出的纯累加器，于是可以**精确**拆出「第 $v$ 个 block 读到的东西里有多少来自第 $u$ 个 block」：
