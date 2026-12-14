@@ -70,7 +70,7 @@ front-matter 由 `src/content.config.ts` 的 zod schema 校验，字段写错构
 
 推送到 `hexo`（默认分支，或 `main`）后由 `.github/workflows/deploy.yml` 构建并把 `dist/` 推到 `gh-pages` 分支，GitHub Pages 从该分支提供服务（Settings → Pages → Source: Deploy from a branch → `gh-pages`）。
 
-自定义域名 `blog.javazero.top` 的所有线路都 CNAME 到 `javazeroo.github.io`。迁出 EdgeOne 已经完成：2026-12-14 用 Google、Cloudflare、DNSPod（doh.pub）、AliDNS 四个解析器查过，返回的都是这一个目标，TTL 3600，线上响应头是 `server: GitHub.com`。剩下两件与仓库无关的收尾：EdgeOne 控制台里解绑域名、删掉旧项目；GitHub Actions Secrets 里的 `EDGEONE_API_TOKEN` 已无人使用，可以删除（`gh secret delete EDGEONE_API_TOKEN`）。配置依据见 [GitHub Pages 自定义子域名文档](https://docs.github.com/en/pages/configuring-a-custom-domain-for-your-github-pages-site/managing-a-custom-domain-for-your-github-pages-site#configuring-a-subdomain)。
+自定义域名 `blog.javazero.top` 的所有线路都 CNAME 到 `javazeroo.github.io`。迁出 EdgeOne 已经完成：2026-12-14 用 Google、Cloudflare、DNSPod（doh.pub）、AliDNS 四个解析器查过，返回的都是这一个目标，TTL 3600，线上响应头是 `server: GitHub.com`。EdgeOne 控制台里的旧项目和 GitHub Actions Secrets 里的 `EDGEONE_API_TOKEN` 都已无人使用，留着不影响任何流程。配置依据见 [GitHub Pages 自定义子域名文档](https://docs.github.com/en/pages/configuring-a-custom-domain-for-your-github-pages-site/managing-a-custom-domain-for-your-github-pages-site#configuring-a-subdomain)。
 
 ### CI 缓存与超时
 
