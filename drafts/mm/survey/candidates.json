@@ -1,0 +1,4756 @@
+[
+ {
+  "key": "vision-encoder",
+  "file": "/home/ljb/JavaZeroo.github.io/drafts/mm/survey/vision-encoder.md",
+  "one_line": "像素怎么变成 LLM 吃的 token、这些 token 由什么目标训出来的编码器产生、它们保留了什么又漏掉了什么（尤其小字与版面），以及编码器该不该要、要多大。",
+  "candidate_posts": [
+   {
+    "title": "一张图变成多少个 token：patch、合并与分辨率预算的账本",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "N=HW/p^2，T=N/m^2+特殊 token；每个 LLM token 覆盖 (pm)^2 像素：196/784/1024/1764/2304 这把尺子",
+     "三种 resize 规则：Qwen smart_resize（factor 28/32，min/max_pixels）、InternVL 448 tile+缩略图、Gemma 4 固定 token 预算（m=48 向下取整）",
+     "单张图在 Qwen 系 processor 里被复制成两帧以配合 3D patch embedding（仅代码）",
+     "ViT FLOPs 账本：2NP + 4N^2d；Qwen2.5-VL 窗口注意力 + 4 层全局层在 65536 patch 时的实际账",
+     "编码器/LLM 算力比 r = P_enc·m^2 / P_act，解释编码器为何不随 LLM 变大",
+     "DeepSeek-OCR 先窗口注意力再 16× 卷积压缩再全局注意力，作为同一账本的另一个解"
+    ],
+    "derivations": [
+     "token 数公式与各模型实例表",
+     "smart_resize 与 Gemma 4 Algorithm 1 的取整推导",
+     "ViT 每层 FLOPs 与窗口注意力的 4Nwd 项（补）",
+     "r = P_enc m^2 / P_act（补）"
+    ],
+    "prerequisites": [
+     "站内 roofline / FlashAttention varlen 调研",
+     "K3 第 6 篇的 3584²→16384 例子",
+     "V4.1 第 7 篇 DeepSeek-ViT 1344²→1024"
+    ],
+    "key_sources": [
+     "ViT arXiv 2010.11929",
+     "Qwen2-VL arXiv 2409.12191",
+     "Qwen2.5-VL arXiv 2502.13923 Table 1",
+     "Qwen3-VL arXiv 2511.21631 + HF config/preprocessor_config",
+     "Gemma 4 arXiv 2607.02770 §2.1 Algorithm 1",
+     "InternVL2.5 arXiv 2412.05271 / InternVL3.5 arXiv 2508.18265",
+     "DeepSeek-OCR arXiv 2510.18234 §3.2",
+     "transformers main@35924ec models/qwen2_vl/image_processing_qwen2_vl.py smart_resize, modeling_qwen2_vl.py PatchMerger"
+    ],
+    "source_quality": "充足：论文、HF config、transformers 代码都已读，数字脚本复算过",
+    "figures": null
+   },
+   {
+    "title": "对比学习的编码器学到了什么：从 InfoNCE 到 SigLIP 的 sigmoid 损失",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "CLIP 对称 InfoNCE，每个负例梯度依赖整行归一化项，所以要 all-gather 并物化 B×B 矩阵",
+     "InfoNCE 的互信息下界 I ≥ log B − L，B=32768 时上限约 10.4 nats（15 bit）",
+     "sigmoid 损失逐对二分类，b=−10 等于 32k batch 下正对的先验 log-odds（约 −10.4）",
+     "chunked 实现：collective permute 转 D 圈，显存从 |B|^2 降到 b^2",
+     "两者都在约 32k batch 饱和；softmax 也能分 tile（Inf-CL），sigmoid 去掉的是归一化耦合",
+     "SigLIP 2 叠加的东西：LocCa 解码器、训练 80% 时加自蒸馏与 masked prediction、NaFlex"
+    ],
+    "derivations": [
+     "InfoNCE 对 logit 的梯度 (p_ij − δ_ij)",
+     "CPC 互信息下界与 log B 上限",
+     "sigmoid 梯度只依赖 (i,j) 一格",
+     "b 的初值由先验 log-odds 推出，b=0 时初始损失量级（补）",
+     "chunked 实现的显存与通信账"
+    ],
+    "prerequisites": [
+     "交叉熵与 softmax",
+     "站内 FlashAttention 的 online softmax（类比 Inf-CL）"
+    ],
+    "key_sources": [
+     "CLIP arXiv 2103.00020 §2",
+     "SigLIP arXiv 2303.15343 §3.1–3.3, Algorithm 1, Fig. 2, §4.8",
+     "SigLIP 2 arXiv 2502.14786 §2",
+     "CPC arXiv 1807.03748",
+     "On Variational Bounds of MI arXiv 1905.06922",
+     "Inf-CL arXiv 2410.17243"
+    ],
+    "source_quality": "充足；SigLIP 正文公式中 b 的符号与 Algorithm 1 不一致，需对照 PDF 原图",
+    "figures": null
+   },
+   {
+    "title": "为什么对比学习的编码器会漏小字：目标、分辨率、数据、层位置四个原因",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "目标：同架构同数据下 TextVQA 为 CLIP 24.6/26.3、CapPa 30.6、AIMv2 37.5，IN-1k 几乎一样（AIMv2 Table 9b）；ARO 的 bag-of-words 捷径；log B 上界",
+     "分辨率：每 token 像素数与字号的关系；MM1 发现分辨率影响大于编码器大小",
+     "数据：Web-SSL 只用 1.3% 文本密集图，OCR & Chart 反超同尺寸 CLIP +4.3%；Kimi-VL 加大 OCR 数据后 caption loss 出现涌现",
+     "层位置：LLaVA 用倒数第二层（最后一层低 0.96%）；PE 显示最好的特征在中间层；DeepStack 取第 8/16/24 层；Qwen3.5 config 中 DeepStack 已关闭",
+     "MMVP 的 CLIP-blind pair（CLIP>0.95 且 DINOv2<0.6）说明除小字外还漏朝向、计数、视角",
+     "回扣 K3：其主要理由是训练稳定，其次才是目标贴合"
+    ],
+    "derivations": [
+     "互信息上界与 caption CE 的对比（我的解读，需标注）",
+     "每 token 像素数与字号的换算（补）"
+    ],
+    "prerequisites": [
+     "篇「对比学习的编码器学到了什么」",
+     "篇「一张图变成多少个 token」"
+    ],
+    "key_sources": [
+     "AIMv2 arXiv 2411.14402 Table 9",
+     "CapPa arXiv 2306.07915",
+     "ARO arXiv 2210.01936",
+     "Web-SSL arXiv 2504.01017 Table 2",
+     "Perception Encoder arXiv 2504.13181 Fig. 8",
+     "LLaVA arXiv 2304.08485 Table 8",
+     "MMVP arXiv 2401.06209",
+     "MM1 arXiv 2403.09611",
+     "Kimi-VL arXiv 2504.07491 §2",
+     "DeepStack arXiv 2406.04334",
+     "Kimi K3 arXiv 2607.24653 Fig. 6"
+    ],
+    "source_quality": "充足；各证据的实验条件不同，文章需逐条写清",
+    "figures": null
+   },
+   {
+    "title": "原生分辨率的 ViT：NaViT 打包、2D RoPE 与位置嵌入插值",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "NaViT 打包 + block-diagonal mask，对应 LLM 侧的 cu_seqlens varlen 注意力；padding < 2%",
+     "factorized / fractional 位置嵌入",
+     "可学习绝对位置嵌入的 bilinear/bicubic 插值（GLM-4.1V Eq.1-2 坐标映射）",
+     "axial 2D RoPE 由 1D RoPE 推出：每轴 d_h/4 个频率，内积只依赖 (Δh,Δw)；对比 RoPE-Mixed",
+     "为什么 MoonViT/GLM-4.1V/Qwen3-VL/Gemma 4/K3 都同时保留两种位置编码",
+     "NaFlex；Qwen2.5-VL 窗口注意力；processor 先按 2×2 组重排 patch，PatchMerger 才能直接 view"
+    ],
+    "derivations": [
+     "2D RoPE 相对位置性质",
+     "插值坐标归一化公式",
+     "FlexiViT PI-resize 伪逆（可选）"
+    ],
+    "prerequisites": [
+     "drafts/llm-arch/refs/positional-encoding.md 的 1D RoPE 推导"
+    ],
+    "key_sources": [
+     "NaViT arXiv 2307.06304 §2",
+     "RoPE-ViT arXiv 2403.13298",
+     "FlexiViT arXiv 2212.08013",
+     "GLM-4.1V arXiv 2507.01006 §2",
+     "SigLIP 2 NaFlex",
+     "transformers modeling_qwen2_vl.py Qwen2VLVisionRotaryEmbedding L224-260, image_processing_qwen2_vl.py L180-210"
+    ],
+    "source_quality": "充足（论文与代码都有）",
+    "figures": null
+   },
+   {
+    "title": "生成式预训练的视觉编码器：CapPa、AIMv2 与 OpenVision 2",
+    "kind": "lineage",
+    "priority": 2,
+    "points": [
+     "CLIP 当年选对比的理由：以 zero-shot ImageNet 衡量，transformer LM 比 BoW 预测慢 3×，对比再快 4×",
+     "CapPa 的 parallel prediction 与 ARO 上的组合理解",
+     "AIMv2：prefix attention、像素 MSE + caption CE，α=0.4",
+     "OpenVision 2：去掉文本编码器，遮掉 2/3 视觉 token，训练提速约 1.5×、显存降约 1.8×",
+     "Kimi 系演化：SigLIP+caption（λ=2）→ 只用 caption 续训 → 从零 NTP"
+    ],
+    "derivations": [
+     "AIMv2 联合目标与 prefix 长度采样"
+    ],
+    "prerequisites": [
+     "对比学习那篇"
+    ],
+    "key_sources": [
+     "CLIP arXiv 2103.00020 Fig. 2",
+     "CapPa arXiv 2306.07915",
+     "AIMv2 arXiv 2411.14402",
+     "OpenVision 2 arXiv 2509.01644",
+     "Kimi-VL arXiv 2504.07491",
+     "Kimi K2.5 arXiv 2602.02276 §4.2"
+    ],
+    "source_quality": "充足",
+    "figures": null
+   },
+   {
+    "title": "视觉编码器从哪来、要多大：五条初始化路线与规模配比",
+    "kind": "lineage",
+    "priority": 2,
+    "points": [
+     "五条路线：直接用对比编码器 / 对比初始化后续训 / 从零训 CLIP / MIM→对比→全模态 / 从零 NTP / 用 LLM 权重初始化",
+     "Qwen 系：DFN → 从零 CLIP → SigLIP 2 续训；InternViT 先对比后 NTP 增量训练",
+     "Penguin-VL 用 Qwen3-0.6B 初始化；DeepSeek-OCR 2 用 Qwen2-0.5B 作编码器",
+     "规模：多数 0.3–0.7B，与 LLM 规模脱钩；InternVL 6B 是例外，其「1/10 token」说法不是受控对照",
+     "接部署：EPD（V4.1 第 8 篇）、InternVL3.5 DvD"
+    ],
+    "derivations": [
+     "r = P_enc m^2 / P_act 的各模型数值"
+    ],
+    "prerequisites": [
+     "token 账本篇",
+     "对比学习篇"
+    ],
+    "key_sources": [
+     "Qwen2-VL / Qwen2.5-VL / Qwen3-VL 报告",
+     "InternVL2.5 arXiv 2412.05271",
+     "Seed1.5-VL arXiv 2505.07062 §2.1.2",
+     "GLM-4.1V arXiv 2507.01006",
+     "Penguin-VL arXiv 2603.06569",
+     "DeepSeek-OCR 2 arXiv 2601.20552",
+     "Kimi K3 arXiv 2607.24653"
+    ],
+    "source_quality": "初始化路线资料充足；编码器规模缺受控实验",
+    "figures": null
+   },
+   {
+    "title": "去掉视觉编码器：从 Fuyu 到 Gemma 4 12B 的 encoder-free 路线",
+    "kind": "lineage",
+    "priority": 2,
+    "points": [
+     "encoder-free 要解决三个问题：收敛慢、模态冲突、语言能力退化",
+     "EVE 加额外视觉监督，EVEv2 分模态权重，Mono-InternVL 加视觉专家，SAIL 用 mixed attention，NEO 用 pre-Buffer 与 Native-RoPE",
+     "Gemma 4 12B：48×48×3 patch 经 35M matmul 直接进 LLM",
+     "用每 token 像素数对齐两条路线：NEO 的 32 和 Gemma 4 12B 的 48 正好等于 encoder-based 模型 patch×合并核",
+     "Seed1.5-VL 不选 encoder-free 的理由是训练效率"
+    ],
+    "derivations": [
+     "patch 投影参数量的账（d 待从 config 核实）"
+    ],
+    "prerequisites": [
+     "token 账本篇"
+    ],
+    "key_sources": [
+     "Fuyu-8B adept.ai blog",
+     "EVE arXiv 2406.11832",
+     "EVEv2 arXiv 2502.06788",
+     "Mono-InternVL arXiv 2410.08202 / 1.5 arXiv 2507.12566",
+     "HoVLE arXiv 2412.16158",
+     "SAIL arXiv 2504.10462",
+     "NEO arXiv 2510.14979",
+     "Gemma 4 arXiv 2607.02770 §2.3"
+    ],
+    "source_quality": "中等：Gemma 4 12B 只有一段描述、没有消融；Fuyu 无论文",
+    "figures": null
+   },
+   {
+    "title": "动手：同一张截图在五个模型里各变成多少 token",
+    "kind": "hands-on",
+    "priority": 3,
+    "points": [
+     "用 transformers 的 image processor 对同一组截图和文档计数 token",
+     "画每 token 像素数与字号的关系",
+     "可选：用 PE / SigLIP 2 做逐层 linear probe，看 OCR 特征在哪一层最好"
+    ],
+    "derivations": [],
+    "prerequisites": [
+     "token 账本篇"
+    ],
+    "key_sources": [
+     "transformers image processors（Qwen2.5-VL、Qwen3-VL、InternVL、Gemma 4、Kimi-VL）"
+    ],
+    "source_quality": "需要本地跑；Gemma 4 processor 实现未核实",
+    "figures": null
+   }
+  ],
+  "scope_judgments": [
+   "LLM 侧的 M-RoPE、interleaved MRoPE、视频时间戳 token 不放本子领域，留给「多模态位置编码」专篇；本块只讲编码器内部的 2D RoPE 和位置嵌入插值",
+   "connector 只讲它对 token 数的影响（2×2/3×3 合并、pixel shuffle、ViR）；Q-Former/Resampler/DeepStack 的系统比较可另起一篇 connector 专题或并入 token 账本篇",
+   "视频编码（3D patch、时间池化、K2.5 四帧平均）只顺带提，放到视频子领域",
+   "生成侧 visual tokenizer（VQ/VAE、统一 tokenizer）不进本块；DeepSeek-OCR 的光学压缩是理解侧实验，保留",
+   "EPD/DvD 部署与 ViT 并行属于系统专题，本块只给算力配比公式再链接",
+   "DeepSeek-OCR 1/2 作为「每 token 像素数 vs 文本信息量」最干净的实验保留，不写成 OCR 模型专题",
+   "K3 MoonViT-V2 与 V4.1 DeepSeek-ViT 只作对照表实例，模型特有改动留在各自连载"
+  ],
+  "overlaps_existing": [
+   "1D RoPE 推导与长度外推：drafts/llm-arch/refs/positional-encoding.md §2.3–2.4（该文已写明多模态位置编码应另起一篇视觉编码器文章），2D RoPE 部分只引用 1D 推导",
+   "FlashAttention / varlen / online softmax：drafts/llm-perf/refs/flash-attention.md，用于 NaViT 打包和 Inf-CL 的类比",
+   "roofline 与 serving cache：token 账本篇引用",
+   "K3 第 6 篇：MoonViT-V2 配置、从零 NTP 的理由、3584²→16384 token，只引用",
+   "K3 第 7、8 篇：ViT 上下文并行、ViT 塞进流水线气泡，只在规模配比篇提一句",
+   "DeepSeek-V4.1 PLAN 第 7 篇：DeepSeek-ViT（3×3 pixel-unshuffle、1344²→1024、线性 patch embedding 以便用 Muon、SigLIP→自回归两阶段），只当实例引用；第 8 篇 EPD 分离在规模配比篇引用",
+   "llm-pipeline-1f1b.mdx 已提到视觉编码器可塞进流水线气泡"
+  ],
+  "newest_2025_2026": [
+   "2025-07 Meta CLIP 2 全球多语言 CLIP 配方（arXiv 2507.22062）",
+   "2025-07 RICE 区域聚类判别编码器，强化 OCR；2025-09 被 LLaVA-OneVision-1.5 采用（arXiv 2507.20025, 2509.23661）",
+   "2025-07 GLM-4.1V/4.5V：AIMv2-Huge 初始化 + 2D RoPE + bicubic 插值位置嵌入（arXiv 2507.01006）",
+   "2025-08 DINOv3：7B SSL 编码器，用 Gram anchoring 修 dense 特征退化（arXiv 2508.10104）",
+   "2025-08 InternVL3.5：ViR 按语义为每个 tile 选 1/4 或 1/16 压缩率，DvD 视觉与语言分离部署（arXiv 2508.18265）",
+   "2025-09 OpenVision 2：只用 caption 损失，编码器扩到 1B（arXiv 2509.01644）",
+   "2025-09/11 Qwen3-VL：SigLIP 2 续训，DeepStack 取 ViT 第 8/16/24 层，patch 16（arXiv 2511.21631）",
+   "2025-10 NEO 原生 VLM，patch 32×32（arXiv 2510.14979）；DeepSeek-OCR 光学上下文压缩（arXiv 2510.18234）；Glyph（arXiv 2510.17800）",
+   "2026-01 DeepSeek-OCR 2：用 Qwen2-0.5B 作视觉编码器，causal flow query 重排视觉 token（arXiv 2601.20552）",
+   "2026-02 Kimi K2.5：MoonViT-3D 去掉对比损失、只用 caption 续训；早融合、低视觉比例效果更好（arXiv 2602.02276）",
+   "2026-02 Qwen3.5：视觉塔与 Qwen3-VL 同形状，config 中 deepstack_visual_indexes 为空（仅 config）",
+   "2026-03 Penguin-VL：用 Qwen3-0.6B 初始化视觉编码器，提出对比学习的 objective mismatch（arXiv 2603.06569）",
+   "2026-04 Qwen3.5-Omni 沿用 Qwen3.5 的 SigLIP2 架构视觉编码器（arXiv 2604.15804）",
+   "2026-06 Gemma 4：150M/550M 编码器 + 固定 token 预算（70–1120）；12B 为 encoder-free，用 35M 的 48×48 patch 投影（arXiv 2607.02770）",
+   "2026-07 Kimi K3：MoonViT-V2 从零只用 NTP 训（arXiv 2607.24653，站内已讲）"
+  ],
+  "misconceptions": [
+   "「SigLIP 更好是因为 sigmoid 能开更大的 batch」：两者都在约 32k 饱和，softmax 也能分块（Inf-CL）。sigmoid 真正去掉的是归一化耦合",
+   "「对比学习编码器不会读字」：CLIP 系在 OCR 上强于 SSL；它的差距是相对 captioning/自回归目标和低分辨率而言",
+   "「SSL 学不会文字是因为没有语言监督」：Web-SSL 显示主要是数据分布问题，只用 1.3% 文本密集图就能反超同尺寸 CLIP",
+   "「最后一层特征最好」：LLaVA 用倒数第二层，PE 显示最好的特征在中间层，DeepStack 取多个中间层",
+   "「视觉 token 数 = patch 数」：要除以 m^2 再加特殊 token，Qwen2-VL 的 224² 图是 256 个 patch、66 个 token",
+   "「原生分辨率 = 不缩放」：smart_resize 和 Gemma 4 都会把尺寸取整并限制在预算内",
+   "「窗口注意力让 ViT 线性」：Qwen2.5-VL 保留了 4 层全局层，最大分辨率时这 4 层的注意力 FLOPs 约等于全部线性层",
+   "「有了 2D RoPE 就不要绝对位置嵌入」：多数新模型两者都保留，绝对嵌入按网格插值",
+   "「LLM 越大编码器越大」：主流编码器在 0.3–0.7B，与 LLM 规模脱钩，InternVL 是例外，且它的说法不是受控对照",
+   "「Encoder-free 没有视觉参数」：视觉参数被挪进了 LLM（视觉专家、pre-Buffer、patch 投影）",
+   "「Qwen3.5 视觉编码器里有 GDN/MoE」：config 是普通 SigLIP2 形状 ViT，GDN 在 LLM 主干里",
+   "「K3 证明对比预训练没用」：K3 的主要理由是训练稳定，结论是在该规模下不是必要的初始化；Qwen3.5、Gemma 4 仍用 SigLIP 系"
+  ],
+  "open_questions": [
+   "SigLIP 正文公式中 b 的符号与 Algorithm 1 伪代码不一致，需对照 PDF 原图",
+   "Qwen2.5-VL ViT intermediate size：论文写 3456，config 写 3420",
+   "Qwen3.5 关闭 DeepStack 的原因无官方说明；没找到 Qwen3.5 自己的技术报告",
+   "Gemma 4 550M 编码器与 So400m 同形状，参数差额来源和预训练方式未写明；12B 的 token 预算和投影维度未核实",
+   "Penguin-VL 重建蒸馏所用的 teacher 未核实",
+   "K3 MoonViT-V2 与 SigLIP 初始化基线「持平」缺具体数表",
+   "DeepSeek-ViT 参数量未核实",
+   "编码器规模对 LLM 规模的受控实验仍缺（2025–2026 未找到）",
+   "InfoNCE 的 log B 上界在 sigmoid 损失下没有直接对应的界"
+  ]
+ },
+ {
+  "key": "connector-fusion",
+  "file": "/home/ljb/JavaZeroo.github.io/drafts/mm/survey/connector-fusion.md",
+  "one_line": "编码器吐出视觉向量以后，用什么算子把它压成 LLM token、从 LLM 的哪一层以什么方式进去、1D RoPE 怎么扩成 (t,h,w) 三轴并对齐真实时间、以及进了 LLM 之后能不能再剪掉一部分。每种做法的 FLOPs 和 KV cache 账本都不一样。",
+  "candidate_posts": [
+   {
+    "title": "视觉向量怎么变成 LLM 的 token：投影、合并与重采样",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "线性 → 两层 MLP（LLaVA / LLaVA-1.5）",
+     "2×2 合并（pixel unshuffle，space-to-depth）+ Linear 等价于 stride-2 的 2×2 卷积；平均池化、C-Abstractor、LDP 是同一个谱上的不同点",
+     "Q-Former / Perceiver Resampler：用可学习 query 做 cross-attention，输出长度固定（32 / 64 / 256）",
+     "主流回到「合并 + MLP」的证据：MM1 的 connector lesson、Idefics3 为 OCR 换掉 perceiver、resampler 的输出没有网格坐标，用不上 M-RoPE",
+     "resampler 仍然适用的场景：MiniCPM-V 4.5 的 3D-Resampler、Aria、视频时间聚合",
+     "InternVL3.5 ViR 按 tile 内容选 256 或 64 个 token；Ovis 的视觉词表是一条旁支"
+    ],
+    "derivations": [
+     "2×2 合并 + Linear = 分块权重求和 = 2×2 stride-2 卷积；平均池化是四块权重相等的特例",
+     "cross-attn 重采样的 FLOPs：K/V 投影 4N_v d² + 注意力 4N_q N_v d；输出长度与分辨率无关",
+     "Flamingo 的 tanh(0)=0 恒等初始化"
+    ],
+    "prerequisites": [
+     "cross-attention",
+     "ViT patch 化（vision-encoder 篇 A）"
+    ],
+    "key_sources": [
+     "LLaVA arXiv 2304.08485",
+     "LLaVA-1.5 arXiv 2310.03744",
+     "BLIP-2 arXiv 2301.12597",
+     "Flamingo arXiv 2204.14198",
+     "Honeybee arXiv 2312.06742",
+     "MobileVLM arXiv 2312.16886 / V2 2402.03766",
+     "MM1 arXiv 2403.09611 §3.2",
+     "Idefics3 arXiv 2408.12637",
+     "InternVL 1.5 arXiv 2404.16821",
+     "InternVL3.5 arXiv 2508.18265",
+     "MiniCPM-V 4.5 arXiv 2509.18154",
+     "transformers models/qwen3_vl/modeling_qwen3_vl.py Qwen3VLVisionPatchMerger",
+     "InternVL3_5 modeling_internvl_chat.py pixel_shuffle"
+    ],
+    "source_quality": "充足：论文、transformers 代码和 HF config 都有",
+    "figures": [
+     "连接器谱系图：分组方式（固定空间窗口还是学出来的软分组）× 输出长度（随分辨率变还是固定）",
+     "合并 + Linear 与等价卷积核的对照示意"
+    ]
+   },
+   {
+    "title": "视觉 token 从哪进 LLM：输入拼接、交叉注意力与 DeepStack 的账本",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "三种融合位置的定义",
+     "Flamingo gated xattn，加上「只看前一张图」的掩码",
+     "Llama 3 §7 选组合式路线的四条理由；405B 上 cross-attn 层约 100B 参数；图像特征是 7680 维多层拼接",
+     "NVLM D/X/H 三种结构用同一底座对比，吞吐分别是 28.8 / 50.6 / 36.2 samples/s",
+     "Idefics2 Finding 2：骨干冻结时 cross-attn 更好，骨干解冻时 decoder-only 更好",
+     "DeepStack：原版把高分辨率 token 分组注入；Qwen3-VL 改成 ViT 第 8/16/24 层注入 LLM 第 0/1/2 层，消融 74.7 → 76.0；Qwen3.5 的 config 里 DeepStack 为空",
+     "图像 token 在 LLM 内部用双向注意力：Gemma 3 代码、ZAYA1-VL、NEO",
+     "2026 年 MOSS-VL 为流式场景重新采用 gated xattn，引入 XRoPE，TTFT 优势从 2.8× 扩大到 5.1×"
+    ],
+    "derivations": [
+     "decoder-only 与 xattn 的 FLOPs 账：前者视觉开销 ∝ L·N_v·P，后者 ∝ (L/k)·N_v·d·d_kv",
+     "KV cache 账本",
+     "用 NVLM Table 3 的序列长度与吞吐核对",
+     "DeepStack 的 Eq.(5)"
+    ],
+    "prerequisites": [
+     "KV cache、prefill/decode（站内 serving cache、显存账本）"
+    ],
+    "key_sources": [
+     "Flamingo arXiv 2204.14198",
+     "Llama 3 Herd arXiv 2407.21783 §7",
+     "NVLM arXiv 2409.11402",
+     "Idefics2 arXiv 2405.02246",
+     "DeepStack arXiv 2406.04334",
+     "Qwen3-VL arXiv 2511.21631 §2.2 / Table 12",
+     "Cambrian-1 arXiv 2406.16860",
+     "MOSS-VL arXiv 2608.15045",
+     "HF Qwen/Qwen3-VL-8B-Instruct config、Qwen/Qwen3.5-397B-A17B config",
+     "transformers modeling_qwen3_vl.py _deepstack_process",
+     "transformers modeling_gemma3.py get_block_sequence_ids_for_mask"
+    ],
+    "source_quality": "充足；Llama 3.2 Vision 的 HF config 需要授权，没有读到，论文已经够用",
+    "figures": [
+     "三种融合位置的结构图 + 序列长度与吞吐条形图",
+     "DeepStack 注入路径图"
+    ]
+   },
+   {
+    "title": "M-RoPE：把一个位置号拆成时间、高、宽三个",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "从 1D RoPE 出发：三轴位置号，每个频率槽分给一个轴",
+     "文本 t=h=w 时与 1D RoPE 逐位相等",
+     "位置号规则：图后的文本从 max(H',W') 接着数（代码可证）。1024 token 的图，1D 编号消耗 1024 个位置号，M-RoPE 只消耗 32",
+     "连续切块 [16,24,24] 的频谱问题：w 轴只分到最低频，45 列的图横向最大相对旋转约 0.008 rad",
+     "交错分配 MRoPE-I 与 Qwen3-VL 的 recomposition_frequencies；spatial-reset",
+     "partial rotary 下 Qwen3.5 的 [11,11,10]；GLM 的 [8,12,12]",
+     "交错分配与 YaRN/NTK 兼容",
+     "不用 M-RoPE 的做法：LLM 用 1D 编号、ViT 内用 2D RoPE；CogVLM 让图像 token 共享一个位置号；V2PE 用分数步长"
+    ],
+    "derivations": [
+     "按轴的相对性证明",
+     "文本退化为 1D 的证明",
+     "位置号增长 H'W' 与 max(H',W') 的对比",
+     "θ_j=b^{-2j/d} 代入 config 算各轴频带",
+     "V2PE 的 p_i=p_{i-1}+δ"
+    ],
+    "prerequisites": [
+     "站内 RoPE 推导与长度外推 drafts/llm-arch/refs/positional-encoding.md",
+     "ViT 内 2D RoPE（vision-encoder 篇 E）"
+    ],
+    "key_sources": [
+     "Qwen2-VL arXiv 2409.12191 §2.1 / Table 8",
+     "Qwen3-VL arXiv 2511.21631 §2.1",
+     "Revisiting Multimodal Positional Encoding (MHRoPE/MRoPE-I) arXiv 2510.23095 ICLR 2026",
+     "V2PE arXiv 2412.09616",
+     "CogVLM arXiv 2311.03079",
+     "transformers modeling_qwen2_vl.py / modeling_qwen3_vl.py get_rope_index、recomposition_frequencies",
+     "HF config：Qwen2-VL-7B、Qwen3-VL-8B/235B、Qwen3.5-397B、GLM-4.5V"
+    ],
+    "source_quality": "充足：论文、代码、多个 config 交叉印证",
+    "figures": [
+     "文本–图–文本的三行位置号网格",
+     "频率槽归属条带图：Qwen2-VL / Qwen3-VL / Qwen3.5 三行",
+     "h、w 轴最大相对旋转角对比"
+    ]
+   },
+   {
+    "title": "视频和音频的时间轴：帧序号、绝对时间、TMRoPE 与文本时间戳",
+    "kind": "generic",
+    "priority": 2,
+    "points": [
+     "三种时间编码各自的位置号公式",
+     "Qwen2.5-VL 把时间号对齐到绝对时间",
+     "Qwen2.5-Omni TMRoPE：每个时间号 40ms，2 秒一块，块内先放视觉再放音频",
+     "Qwen3-Omni：每个时间号 80ms，改交错 24/20/20，取消固定的 2 秒块",
+     "Qwen3-VL 与 GLM-4.1V 改用文本时间戳 token，Qwen3-VL 给了理由：长视频的时间号又大又稀疏",
+     "VideoRoPE（LTA、对角布局、ATS）；HoPE（Thm 3.1、最低频置零、DTS）；VRoPE"
+    ],
+    "derivations": [
+     "时间号换算 p^t=⌊秒×r⌋，1 小时视频的上界",
+     "代码注释里的间隔 25×2/1=50",
+     "HoPE Thm 3.1 的直观解释",
+     "VideoRoPE Eq.(7)"
+    ],
+    "prerequisites": [
+     "篇 3"
+    ],
+    "key_sources": [
+     "Qwen2.5-VL arXiv 2502.13923 §2.1.3",
+     "Qwen2.5-Omni arXiv 2503.20215 §2.2",
+     "Qwen3-Omni arXiv 2509.17765 §2.3",
+     "Qwen3-VL arXiv 2511.21631 §2.3",
+     "GLM-4.1V arXiv 2507.01006",
+     "VideoRoPE arXiv 2502.05173",
+     "HoPE arXiv 2505.20444",
+     "VRoPE arXiv 2502.11664",
+     "transformers modeling_qwen2_5_omni.py get_rope_index"
+    ],
+    "source_quality": "较充足；Qwen3-Omni 的 config 写 13/s，论文写 80ms，两者有出入，待核实",
+    "figures": [
+     "同一段音视频在三种方案下的 token 序列和 p^t"
+    ]
+   },
+   {
+    "title": "多模态 RoPE 的设计空间：位置号设计 × 频率分配",
+    "kind": "lineage",
+    "priority": 2,
+    "points": [
+     "列一张二维表：位置号设计（1D / 3D / 对角 / 圆环 / spatial-reset / 分数步长）× 频率分配（切块 / 交错 / 按头 / 加维 / 置零）",
+     "放进表里的方法：vanilla、V2PE、M-RoPE、VideoRoPE、HoPE、Circle-RoPE、MHRoPE、MRoPE-I、Native-RoPE、XRoPE、iRoPE/p-RoPE",
+     "用 MHRoPE 的三条准则作为评判标准",
+     "写清各自的失败模式：对角布局让图像与生成文本的位置号重叠，导致重复输出；Circle-RoPE 没有时间轴"
+    ],
+    "derivations": [
+     "Circle-RoPE 的 PTD 定义，以及 PTD=0 推出等距",
+     "MHRoPE Eq.(3)(4) 的时空解耦"
+    ],
+    "prerequisites": [
+     "篇 3"
+    ],
+    "key_sources": [
+     "arXiv 2510.23095",
+     "arXiv 2505.16416",
+     "arXiv 2502.05173",
+     "arXiv 2505.20444",
+     "NEO arXiv 2510.14979",
+     "MOSS-VL arXiv 2608.15045",
+     "Llama 4 blog 2025-04-05",
+     "Gemma 4 arXiv 2607.02770"
+    ],
+    "source_quality": "充足；RIG-RoPE（2608.05154）证据弱，只放脚注",
+    "figures": [
+     "设计空间二维表"
+    ]
+   },
+   {
+    "title": "「early fusion」的三种意思：Chameleon、原生多模态 scaling law 与训练时序",
+    "kind": "generic",
+    "priority": 2,
+    "points": [
+     "Roadmap 论文对 late / mid / early fusion 的定义",
+     "离散 token 早融合：Chameleon 共享权重带来跨模态 logit 范数竞争，用 QK-Norm 和 z-loss 稳住；Emu3 / Emu3.5",
+     "Shukor 的 scaling law：loss 指数 −0.0492 与 −0.0494 几乎相同；N/D 分别按 C^0.053 与 C^0.076 增长；MoE 专家自发按模态特化",
+     "产品语境：Llama 4、Qwen3.5 说 early fusion，但都带 ViT",
+     "训练时序语境：Kimi K2.5 的视觉注入时机消融",
+     "反方：Llama 3 §7 选组合式路线的理由",
+     "encoder-free 连接器（Gemma 4 12B 的单个 matmul）与 vision-encoder 篇 G 分工"
+    ],
+    "derivations": [
+     "L=E+A/N^α+B/D^β 推到 compute-optimal 的 N/D",
+     "softmax 平移不变性为什么会引发范数竞争"
+    ],
+    "prerequisites": [
+     "站内 scaling law 调研",
+     "norm/residual 调研"
+    ],
+    "key_sources": [
+     "Chameleon arXiv 2405.09818",
+     "Scaling Laws for Native Multimodal Models arXiv 2504.07951",
+     "Kimi K2.5 arXiv 2602.02276 Table 1",
+     "Toward Native Multimodal Modeling: A Roadmap arXiv 2605.25343",
+     "Emu3.5 arXiv 2510.26583",
+     "Llama 4 blog",
+     "HF Qwen3.5 model card"
+    ],
+    "source_quality": "充足",
+    "figures": [
+     "early fusion 三种含义的对照表"
+    ]
+   },
+   {
+    "title": "模态专家：visual expert、模态分组 MoE 与 Mixture-of-Transformers",
+    "kind": "generic",
+    "priority": 2,
+    "points": [
+     "CogVLM visual expert 的公式",
+     "MoMa 按模态分组路由：FLOPs 节省 3.7×",
+     "MoT 按模态拆开所有非 embedding 参数：55.8% FLOPs 达到 dense 基线",
+     "BAGEL 理解与生成各一套专家",
+     "对照：不看模态的 MoE。Aria 的模态特化是自发出现的；Shukor 发现不看模态的路由更好",
+     "分模态负载均衡：链接 V4.1 的 bias_vl",
+     "2026：Routing Distraction、SMoES（EP 通信 −56.1%）、ZAYA1-VL 的 vision LoRA"
+    ],
+    "derivations": [
+     "硬路由的参数与 FLOPs 账",
+     "模态比例失衡下的负载均衡统计"
+    ],
+    "prerequisites": [
+     "站内 MoE 调研（aux-free 均衡）"
+    ],
+    "key_sources": [
+     "CogVLM arXiv 2311.03079",
+     "MoMa arXiv 2407.21770",
+     "Mixture-of-Transformers arXiv 2411.04996",
+     "BAGEL arXiv 2505.14683",
+     "Aria arXiv 2410.05993",
+     "arXiv 2504.07951 Fig.11",
+     "arXiv 2604.08541",
+     "arXiv 2604.23996",
+     "arXiv 2605.08560"
+    ],
+    "source_quality": "较充足；2026 年的三篇只读了摘要",
+    "figures": [
+     "硬分配、分组路由、不看模态的路由三种结构对照"
+    ]
+   },
+   {
+    "title": "高分辨率在 LLM 序列里怎么排：切块、缩略图、tile 标记与 AnyRes",
+    "kind": "generic",
+    "priority": 2,
+    "points": [
+     "演进线：LLaVA-1.5-HD → AnyRes → InternVL 宽高比匹配（35 种比例，面积不超过两倍的规则）→ LLaVA-OV 阈值降采样",
+     "怎么告诉 LLM 各 tile 的位置：1-D tile tag、换行符 \\n、<tile_newline>、缩略图；NVLM tag 消融 806 / 787 / 728",
+     "Molmo 的重叠切块",
+     "原生分辨率为什么最终取代切块"
+    ],
+    "derivations": [
+     "InternVL / DeepSeek-VL2 / LLaVA-OV 的序列长度公式",
+     "宽高比匹配规则"
+    ],
+    "prerequisites": [
+     "篇 1",
+     "vision-encoder 篇 A"
+    ],
+    "key_sources": [
+     "LLaVA-1.5 arXiv 2310.03744 §3.4",
+     "LLaVA-NeXT blog 2024-01-30",
+     "LLaVA-OneVision arXiv 2408.03326",
+     "InternVL 1.5 arXiv 2404.16821 §3.3",
+     "NVLM arXiv 2409.11402 Table 1",
+     "DeepSeek-VL2 arXiv 2412.10302",
+     "Idefics3 arXiv 2408.12637",
+     "Molmo arXiv 2409.17146"
+    ],
+    "source_quality": "充足；与 vision-encoder 篇 A 有重叠，本篇只写序列布局，也可以合并",
+    "figures": [
+     "几种 tile 布局的序列示意"
+    ]
+   },
+   {
+    "title": "在 LLM 里剪视觉 token：FastV 的账本与它为什么常输给随机",
+    "kind": "generic",
+    "priority": 3,
+    "points": [
+     "FastV 的现象（深层图像 token 平均注意力只有 system prompt 的 0.21%）和方法",
+     "PDrop、SparseVLM、VisionZip、DART",
+     "三条批评：RoPE 带来的位置偏置会剪掉图像上半部；注意力打分与 FlashAttention 不兼容；常输给随机丢弃和池化基线",
+     "2026 的方向：中间层再做文本引导、剔除 sink token、自蒸馏、KV 剪枝",
+     "与在连接器里定长压缩的取舍"
+    ],
+    "derivations": [
+     "FastV 的 FLOPs 降幅公式；按 7B / 13B 代入得约 48%",
+     "RoPE 衰减如何造成上下偏置"
+    ],
+    "prerequisites": [
+     "站内 FlashAttention 笔记",
+     "RoPE 衰减（positional-encoding.md §2.5 / §2.17）"
+    ],
+    "key_sources": [
+     "FastV arXiv 2403.06764",
+     "PyramidDrop arXiv 2410.17247",
+     "SparseVLM arXiv 2410.04417",
+     "VisionZip arXiv 2412.04467",
+     "Feather arXiv 2412.13180",
+     "arXiv 2502.11501",
+     "DART arXiv 2502.11494",
+     "arXiv 2609.34861",
+     "arXiv 2609.01004",
+     "arXiv 2609.32353"
+    ],
+    "source_quality": "论文多，质量参差，需要精选 5–6 篇；2026 年的论文只读了摘要",
+    "figures": [
+     "按注意力保留 token 的网格热力图"
+    ]
+   },
+   {
+    "title": "动手：打印 Qwen3-VL 的 position_ids、频率槽归属与 DeepStack 注入点",
+    "kind": "hands-on",
+    "priority": 3,
+    "points": [
+     "构造「文本 + 图 + 文本 + 视频」的输入",
+     "打印 get_rope_index 输出的三行位置号",
+     "打印每个频率槽属于哪个轴，并和 Qwen2-VL 对比",
+     "确认 _deepstack_process 修改了哪些位置",
+     "在 1D 编号下统计按注意力打分的上下偏置"
+    ],
+    "derivations": [
+     "不推新公式，用来验证篇 3 和篇 9 的推导"
+    ],
+    "prerequisites": [
+     "篇 3"
+    ],
+    "key_sources": [
+     "transformers main：models/qwen3_vl/modeling_qwen3_vl.py、models/qwen2_vl/modeling_qwen2_vl.py、image_processing_qwen2_vl.py"
+    ],
+    "source_quality": "充足",
+    "figures": [
+     "打印结果的可视化"
+    ]
+   }
+  ],
+  "scope_judgments": [
+   "ViT 内部的 2D RoPE、可学习位置嵌入插值、smart_resize 的取整规则归 vision-encoder 子领域；本专栏的多模态位置编码只讲 LLM 侧（M-RoPE 等），并说明「LLM 侧用 1D 编号时，二维信息靠 ViT 保留」",
+   "高分辨率的 token 数公式归 vision-encoder 篇 A；本子领域只写 tile 在 LLM 序列里怎么排（tag、换行、缩略图）。也可以把两篇合成一篇，由规划方决定",
+   "音频编码器与语音离散化归 omni / 语音子领域；本子领域只讲 TMRoPE / TM-RoPE 这类时间对齐的位置编码",
+   "EPD 分离部署、InternVL3.5 的 DvD、视觉 KV cache 剪枝属于 serving 话题；本专栏如有部署篇就放那里，这里只在融合账本里提一句",
+   "LLM 内的 token 剪枝放进本专栏，但排优先级 3：论文量大、质量参差，主流模型并不在部署中使用。写成「账本 + 批评」形式，不做方法清单",
+   "Qwen 系的具体数值（mrope_section、DeepStack 层号）只作通用机制的例子；如果以后开 Qwen 连载，交错 MRoPE 的落地细节应放进连载",
+   "Chameleon、Emu3.5、BAGEL 这类离散 token / 生成侧内容，本子领域只讲融合方式；VQ tokenizer 与生成目标归生成侧子领域",
+   "RIG-RoPE（2608.05154）证据弱，作者自述任务收益未确立，不单独成节"
+  ],
+  "overlaps_existing": [
+   "drafts/llm-arch/refs/positional-encoding.md：1D RoPE 推导（§2.3–2.4）、长程衰减（§2.5）、YaRN/NTK（§2.9–2.13）、NoPE（§2.16）、p-RoPE 与频率分工（§2.17）。M-RoPE 各篇直接引用，不重推",
+   "站内 Kimi K3 第 6 篇：MoonViT-V2 的 2×2 合并 + 时间池化、PatchMergerMLPV2、3584² → 16384 token。连接器篇只作例子并链接",
+   "站内 K3 第 7、8 篇：ViT 的上下文并行与流水线气泡，属于系统话题，只引用",
+   "DeepSeek-V4.1 第 7 篇：3×3 pixel-unshuffle、线性 patch embedding、bias / bias_vl 分模态均衡。连接器篇与模态专家篇引用；第 8 篇的 EPD 分离部署留给 serving 话题",
+   "llm 专栏的 MoE 调研（aux-free 负载均衡）、scaling law 调研、norm/residual 调研、FlashAttention 笔记、serving cache 与显存账本：分别作为模态专家篇、early fusion 篇、剪枝篇、融合账本篇的前置",
+   "兄弟调研 drafts/mm/survey/vision-encoder.md：token 数基本公式（篇 A）、ViT 内 2D RoPE 与 NaViT（篇 E）、encoder-free（篇 G）、动手统计 token 数（篇 H）。本子领域的高分辨率篇与它的篇 A 有重叠，需要分工或合并"
+  ],
+  "newest_2025_2026": [
+   "2025-07 GLM-4.1V/4.5V：LLM 侧用 3D-RoPE（[8,12,12]，partial 0.5），视频每帧后插时间戳 token（arXiv 2507.01006）",
+   "2025-08 InternVL3.5：ViR 按 tile 自适应输出 256 或 64 个 token，DvD 把视觉与语言分机部署，推理快 4.05×（arXiv 2508.18265）",
+   "2025-09 Qwen3-Omni：TM-RoPE 改为交错 24/20/20，每个时间号 80ms，取消 2 秒块（arXiv 2509.17765）",
+   "2025-09 MiniCPM-V 4.5：3D-Resampler 把 6 帧压成 64 token（arXiv 2509.18154）",
+   "2025-10/11 Qwen3-VL：interleaved MRoPE [24,20,20]、取 ViT 8/16/24 层做 DeepStack、视频改用文本时间戳（arXiv 2511.21631）",
+   "2025-10 MHRoPE / MRoPE-I（ICLR 2026）：提出多模态 RoPE 的三条准则和 spatial-reset（arXiv 2510.23095）",
+   "2025-10 NEO：Native-RoPE，为 H/W 新增 head 维（arXiv 2510.14979）；DeepSeek-OCR：16× 卷积压缩器（arXiv 2510.18234）；Emu3.5：离散 token 早融合，训练数据超过 10T token（arXiv 2510.26583）",
+   "2026-02 Kimi K2.5：消融视觉何时开始混入、混多少，结论是从头以 10:90 混入最好（arXiv 2602.02276）",
+   "2026-02 Qwen3.5（后续 3.6、3.8 沿用）：官方称 early fusion 但仍带 ViT；config 去掉了 DeepStack；partial rotary 0.25 下 MRoPE 为 [11,11,10]（HF config）",
+   "2026-04 Routing Distraction：多模态 MoE 的中间层路由被图像输入拉偏（arXiv 2604.08541）；SMoES：按模态引导专家分箱，EP 通信 −56.1%（arXiv 2604.23996）",
+   "2026-05 Native Multimodal Modeling Roadmap 形式化定义了 late / mid / early fusion（arXiv 2605.25343）；ZAYA1-VL 用 vision LoRA，并让图像 token 双向注意力（arXiv 2605.08560）",
+   "2026-06 Gemma 4：12B 去掉视觉编码器，48² patch 经单个 matmul 直接投到 LLM；全局层用 p-RoPE（arXiv 2607.02770）",
+   "2026-08 MOSS-VL：gated cross-attention 为流式场景回潮，12/48 层，提出 XRoPE，TTFT 优势从 2.8× 扩大到 5.1×（arXiv 2608.15045）",
+   "2026-08 DeepSeek-V4-Flash-Vision-Exp：config 显示 3×3 下采样、vision_max_n_token=384（HF config）",
+   "2026-08/09 LLM 内视觉 token 剪枝论文井喷：中间层再做文本引导、剔除 sink token、在线自蒸馏、视觉 KV cache 剪枝（arXiv 2609.34861 / 2609.01004 / 2609.32353 / 2608.24063）"
+  ],
+  "misconceptions": [
+   "「early fusion = 没有视觉编码器」只在 Chameleon 和 Shukor 的定义下成立。Llama 4、Qwen3.5 说的 early fusion 都带 ViT，指视觉 token 从输入端进入共享主干并从预训练起联合训练；Kimi K2.5 的 early fusion 指训练时间线上视觉何时开始混入",
+   "「late fusion 一定更强」不成立：Shukor 训练的 457 个模型里，两者的 loss–compute 指数几乎相同",
+   "VLM 里说的「pixel shuffle」实际做的是 space-to-depth，对应 PyTorch 的 pixel_unshuffle；InternVL 的 ps_version v1 还会把图像转置",
+   "「Q-Former / resampler 比 MLP 先进」不成立：MM1 的对照显示连接器类型影响很小，token 数和分辨率才是主要变量；2024 年后主流开源模型都回到了「合并 + MLP」",
+   "「cross-attention 融合已被淘汰」不成立：Llama 3.2 Vision 用它，2026 年 MOSS-VL 为流式场景又用回了它",
+   "「M-RoPE 改变了文本的位置编码」不成立：文本的 t=h=w，逐个频率槽与 1D RoPE 相同；变化只在图像后的文本起始号（加 max(H',W')，而不是 H'W'）",
+   "「交错 MRoPE 与原版差不多，每轴都拿约 1/3 的维度」：维度数接近，但频带不同。原版 w 轴只分到最低频，横向相对位置几乎转不动",
+   "「Qwen3-VL 视频的时间在 MRoPE 里」不成立：Qwen3-VL 改用文本时间戳，代码把视频按时间片拆成多个 t=1 的 grid",
+   "「DeepStack 就是多层特征拼接」不准确：原版是把高分辨率 token 分组后逐层注入，Qwen3-VL 才改成取 ViT 中间层；Qwen3.5 的 config 已把它清空",
+   "「现代 VLM 都用 M-RoPE」不成立：Kimi、DeepSeek-VL2、InternVL、LLaVA 系的 LLM 侧都用 1D 编号",
+   "「LLM 内剪视觉 token 是部署标配」不成立：主流做法是在连接器里定长压缩；按注意力剪有 RoPE 位置偏置、与 FlashAttention 冲突，还常输给随机丢弃",
+   "「visual expert 与 MoE 的模态路由是一回事」不成立：CogVLM、MoMa、MoT 按 token 类型硬分配参数；DeepSeek、Kimi、Qwen MoE 的路由不看模态，特化是自发出现的；V4.1 的 bias_vl 是第三种做法，只把负载均衡按模态分开统计"
+  ],
+  "open_questions": [
+   "Qwen3.5 去掉 DeepStack 的原因：只有 config 和代码证据，没有找到官方说明",
+   "Qwen3-Omni 的时间分辨率：论文写 80ms，config 写 position_id_per_seconds=13（约 76.9ms）",
+   "Qwen3-VL 是否用了 spatial-reset：HF 代码里 h/w 仍加了 start_position，看起来没有，需对照官方仓库或 vLLM 实现",
+   "Llama 3.2 Vision 与 Llama 4 的 HF config 需授权，未核实视觉连接器形状与 cross-attn 层号；Llama 4 的图像 token 是否走 NoPE 层也未核实",
+   "FastV 论文报的 45% 是什么口径（n 是否含文本）未核对；NVLM 吞吐比的拆解是我的推算",
+   "HoPE / VideoRoPE 的 δ 取值与 DTS 缩放集合未摘录；2026 年的 MoE 路由论文和剪枝论文只读了摘要",
+   "Gemma 3 的图像 token 双向注意力只在 transformers 代码中看到，报告未写；Kimi 系 LLM 侧用 1D RoPE 是从 config 推断的",
+   "CogVLM2 / GLM-4V 是否沿用 visual expert 未查"
+  ]
+ },
+ {
+  "key": "vlm-training",
+  "file": "/home/ljb/JavaZeroo.github.io/drafts/mm/survey/vlm-training.md",
+  "one_line": "一个现成 LLM 加一个 ViT，要分几段训、loss 落在哪些 token 上、长短样本和文本数据怎么配才不掉文本能力，以及 MMMU/MMBench 这类分数到底测了什么、会被答案抽取、judge 和污染带偏多少。",
+  "candidate_posts": [
+   {
+    "title": "VLM 的训练阶段从两段变成五段，又变回一段：每一段在解决什么问题",
+    "kind": "lineage",
+    "priority": 1,
+    "points": [
+     "LLaVA 两段：Stage 1 只训 projector（等于给冻结 LLM 训一个视觉 tokenizer），Stage 2 训 projector+LLM，ViT 始终冻结；LLaVA-1.5 用格式提示解决长短答冲突",
+     "LLaVA-OV 插入 Stage-1.5 高质量知识段（4M，99.8% 合成）；InternVL2.5 做 ViT 增量学习并渐进放大 LLM，78B 只训约 120B token",
+     "T 级多段预训练：Qwen2.5-VL 1.5T+2T+0.6T、Kimi-VL 2T+1.4T+0.6T+0.3T、Seed1.5-VL 16B+3T+240B、MiMo-VL 2.4T（末段灌 long-CoT）、Qwen3-VL 67B+1T+1T+100B 到 262K",
+     "InternVL3/3.5 单阶段原生预训练（仍从 Qwen2.5 base 初始化）；K2.5、Llama 4、Qwen3.5 在 LLM 预训练期就混视觉",
+     "每段统一落到四列：冻谁、喂什么、多少 token、多长序列"
+    ],
+    "derivations": [
+     "token 账本：seq×batch×步数（GLM-4.1V 约 1.51T 个位置；Seed Stage 1 约 42,250 步），标为推算"
+    ],
+    "prerequisites": [
+     "LLM 预训练/SFT/RL",
+     "llm 专栏 scaling law 笔记"
+    ],
+    "key_sources": [
+     "LLaVA 2304.08485",
+     "LLaVA-1.5 2310.03744",
+     "LLaVA-OneVision 2408.03326",
+     "InternVL2.5 2412.05271",
+     "Qwen2.5-VL 2502.13923",
+     "Kimi-VL 2504.07491",
+     "Seed1.5-VL 2505.07062",
+     "MiMo-VL 2506.03569",
+     "GLM-4.1V/4.5V 2507.01006",
+     "Qwen3-VL 2511.21631",
+     "InternVL3 2504.10479",
+     "InternVL3.5 2508.18265",
+     "Kimi K2.5 2602.02276",
+     "Llama 4 博客 2025-04-05"
+    ],
+    "source_quality": "充足：8 篇以上技术报告都有阶段表与 token 数；Llama 4 与 Qwen3.5 只有博客/model card",
+    "figures": [
+     "训练阶段泳道图：每个模型一行，色块标可训模块，长度条标 token 数与序列长度"
+    ]
+   },
+   {
+    "title": "图像 token 不算 loss：VLM 的训练目标、loss mask 与 token 账本",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "混合序列的 label 构造：图像位置填 IGNORE_INDEX，system/user 回合 mask，只监督回答与结束符",
+     "caption 与交错数据的监督位置不同",
+     "Qwen2-VL 原文：1.4T 累计 token 含图像 token，只监督文本 token；有监督比例很低",
+     "图像 token 不算 loss 但前向反向照算，算力按 6N(T_text+T_img) 加 ViT FLOPs",
+     "对照：Chameleon 类离散图像 token 的生成模型，图像 token 也算 loss"
+    ],
+    "derivations": [
+     "L = -Σ_{i∈S} w_i log p(x_i|x_<i)，S 为被监督位置",
+     "有监督比例 ρ=|S|/L 与 C≈6ND 的对应"
+    ],
+    "prerequisites": [
+     "next-token prediction 与 ignore_index",
+     "llm 专栏显存账本"
+    ],
+    "key_sources": [
+     "LLaVA 2304.08485 式 (3)、Table 2",
+     "haotian-liu/LLaVA llava/constants.py（IGNORE_INDEX=-100, IMAGE_TOKEN_INDEX=-200）",
+     "haotian-liu/LLaVA llava/model/llava_arch.py:263",
+     "Qwen2-VL 2409.12191 §2.2",
+     "InternVL3.5 2508.18265 式 (1)",
+     "Chameleon 2405.09818"
+    ],
+    "source_quality": "充足：论文原文 + 代码路径都已核实",
+    "figures": [
+     "一条 packed 序列的 loss mask 图：色块区分 system/user/图像/回答/下一样本，下方画 label，右侧画块对角注意力"
+    ]
+   },
+   {
+    "title": "长短回答怎么平衡：token 平均、样本平均与平方根平均的推导",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "统一式 w_s=N_s^{-α}；样本总权重 ∝ N_s^{1-α}；α=0/0.5/1 分别对应 token 平均、square averaging、样本平均",
+     "任务梯度份额 p_k n_k^{1-α}/Σ p_j n_j^{1-α}；数值例：MCQ 采样 60% 在 token 平均下只占 0.16% 梯度",
+     "配比口径：条目 vs token（Qwen2.5-VL SFT 50% 是条目，InternVL2.5 的 4.92% 是 token）",
+     "全局归一化：梯度累积与 DP 下分母必须是全局权重和（HF 2024-10 梯度累积修复）",
+     "Molmo2 对视频 caption 固定 0.1、pointing 0.2；Qwen3-VL 改为平方根归一化；GLM RL 的 per-sample 是另一个问题"
+    ],
+    "derivations": [
+     "从 InternVL2.5 的 L=Σ w_i/Σw_j · L_i 推到样本总权重 N^{1-α}",
+     "任务梯度份额公式与三组 α 的数值",
+     "梯度累积下 mean-of-means 与全局 token 均值的差"
+    ],
+    "prerequisites": [
+     "交叉熵",
+     "梯度累积与数据并行"
+    ],
+    "key_sources": [
+     "InternVL2.5 2412.05271 §4",
+     "InternVL3 2504.10479 式 (6)(7)",
+     "InternVL3.5 2508.18265 式 (2)",
+     "Qwen3-VL 2511.21631 §1",
+     "Molmo2 2601.10611 §3",
+     "HF blog Fixing Gradient Accumulation (2024-10-16)"
+    ],
+    "source_quality": "充足；Molmo2 √n 权重的确切形式需看 allenai/molmo 代码确认",
+    "figures": [
+     "N^{1-α} 三条曲线（对数横轴）+ 三类任务梯度份额堆叠条"
+    ]
+   },
+   {
+    "title": "VLM 的 packing 是二维装箱：注意力掩码、位置 id 与装箱算法",
+    "kind": "hands-on",
+    "priority": 2,
+    "points": [
+     "padding 效率 η=ΣL_b/(B·L_max)；图文长度跨两三个数量级",
+     "LLM token 与 ViT crop 双约束：Molmo2 在 T≤16384、I≤128 下最大化 T+30·I，池 48 个样本 DP 求解",
+     "朴素贪心把长短样本分箱，配合 token 平均加剧权重失衡；Eagle 2 balance-aware greedy knapsack（packing 提速 2–3×）",
+     "离线 vs 在线：LLaVA-OV-1.5 离线 11× 压缩，Nemotron 在线 buffer，InternVL2.5 select/search/pack/maintain",
+     "块对角 mask、cu_seqlens、位置 id 与 M-RoPE 每样本重置；message tree 15× 训练效率",
+     "动手：小脚本比较三种装箱的 η 与箱内长度分布"
+    ],
+    "derivations": [
+     "η 公式",
+     "二维背包目标函数"
+    ],
+    "prerequisites": [
+     "长短回答 loss 权重那篇",
+     "FlashAttention varlen"
+    ],
+    "key_sources": [
+     "Molmo2 2601.10611 App.",
+     "Eagle 2 2501.14818 §2.3 Fig. 9–10",
+     "InternVL2.5 2412.05271 §4.2",
+     "LLaVA-OV-1.5 2509.23661 §4.2",
+     "Qwen2.5-VL 2502.13923",
+     "Open-Qwen2VL 2504.00595 §2.3",
+     "Nemotron Nano V2 VL 2511.03929"
+    ],
+    "source_quality": "论文充足；各家 packing 代码实现位置未查",
+    "figures": [
+     "朴素贪心 vs balance-aware 两种装法的箱内长度分布，箱子带 LLM token 与 ViT crop 两个刻度"
+    ]
+   },
+   {
+    "title": "加视觉不掉文本：文本比例、注入时机、冻结与文本恢复",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "DeepSeek-VL 的模态竞争：只喂多模态时语言指标骤降，扫配比后取 7:3",
+     "MM1 45/45/10；VILA：caption 对预训练 MMLU 掉 17.2%、交错约 5%、文本 SFT 可恢复；NVLM 文本 SFT 后数学/代码 +4.3",
+     "Seed Stage 1 约 5%；InternVL3 1:3；InternVL3.5 1:2.5；Qwen3-VL S2 提高文本比例",
+     "K2.5 固定预算实验：早注入 10% 优于晚注入 50%；Meta vision laziness 与 L70/U25/G5",
+     "Nemotron Nano V2 VL 单独的代码 SFT 文本恢复阶段；冻结路线（Llama 3 vision、NVLM-X）与 VILA 的 ICL 代价",
+     "反向迁移：K2.5 视觉 RL 后 MMLU-Pro 84.7→86.4；对照实验怎么做才算证明"
+    ],
+    "derivations": [
+     "固定预算下注入时间 s=1-v/r（v=10% 时三组对应 0/0.5/0.8，标为推算）"
+    ],
+    "prerequisites": [
+     "训练阶段谱系那篇"
+    ],
+    "key_sources": [
+     "DeepSeek-VL 2403.05525 §3.2.2",
+     "MM1 2403.09611 §3.3",
+     "VILA 2312.07533 §3",
+     "NVLM 2409.11402",
+     "Seed1.5-VL 2505.07062 §3.2",
+     "InternVL3 2504.10479",
+     "InternVL3.5 2508.18265",
+     "Kimi K2.5 2602.02276 Table 1–2",
+     "Towards Physics of Multimodal Pretraining 2608.05000",
+     "Nemotron Nano V2 VL 2511.03929 §3.4",
+     "Llama 3 Herd 2407.21783",
+     "Idefics2 2405.02246"
+    ],
+    "source_quality": "充足；各家比例口径（token/样本/文档）不统一，需逐条注明",
+    "figures": [
+     "各模型文本占比条形图（标口径与阶段）",
+     "K2.5 注入时机示意：同面积视觉色块在 0%/50%/80% 处开始"
+    ]
+   },
+   {
+    "title": "「原生多模态」的四种意思与 scaling law：early fusion 到底比 late fusion 好在哪",
+    "kind": "generic",
+    "priority": 2,
+    "points": [
+     "先定义：无编码器的 early fusion（Apple NMM）、单阶段联合但从预训练 LLM 初始化（InternVL3）、LLM 预训练期混视觉 token 仍有 ViT（Llama 4、K2.5、Qwen3.5）、ViT 从零用 NTP 训（K3）",
+     "Apple NMM：457 个模型，early L∝C^-0.0492 与 late C^-0.0494 几乎相同；小模型 early 占优；MoE 学出模态专属权重",
+     "N*∝C^0.526、D*∝C^0.473，与 Chinchilla 对照",
+     "Meta 物理论文：早统一优于晚对齐，共享注意力+模态专属 FFN 促进协同；Rosetta 处理新模态遗忘",
+     "Roadmap 2605.25343 对 native 的形式定义"
+    ],
+    "derivations": [
+     "从 L=E+A/N^α+B/D^β 推最优分配（引用 llm 专栏推导），算力 ×10 时参数 ×3.36、数据 ×2.97"
+    ],
+    "prerequisites": [
+     "llm 专栏 scaling law 笔记",
+     "vision-encoder 调研的 encoder-free 篇"
+    ],
+    "key_sources": [
+     "Scaling Laws for Native Multimodal Models 2504.07951",
+     "InternVL3 2504.10479 §2.2",
+     "Chameleon 2405.09818",
+     "Kimi K2.5 2602.02276",
+     "Towards Physics of Multimodal Pretraining 2608.05000",
+     "Rosetta 2607.00293",
+     "Toward Native Multimodal Modeling: A Roadmap 2605.25343",
+     "Llama 4 博客",
+     "Qwen/Qwen3.5-397B-A17B model card"
+    ],
+    "source_quality": "中等：Llama 4、Qwen3.5 只有博客/model card，Qwen3.5 博客正文未取到",
+    "figures": [
+     "四种 native 的结构对照图",
+     "early vs late 的 loss-compute 曲线示意"
+    ]
+   },
+   {
+    "title": "预训练数据：重写 caption、交错图文与长尾重采样",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "alt-text 的问题；ShareGPT4V（GPT-4V 100K、平均 942 字符 → Share-Captioner 1.2M）、DenseFusion（视觉专家先验）、PixMo（口述、不蒸馏）、LLaVA-OV 自举重写 3.5M",
+     "交错数据四代：MMC4（CLIP 插图）→ OBELICS（保留原结构）→ OmniCorpus（8.6B 图）→ MINT-1T（含 PDF/arXiv）",
+     "MM1 Lesson：交错管 few-shot 与文本、caption 管 zero-shot、合成 caption 只占 7% 也有效",
+     "Seed 长尾沙盒：Max100-15M 稀有类 89.41 vs 随机 46M 10.46；LLaVA-OV-1.5 MetaCLIP 概念逆频率采样 85M",
+     "Seed 分域 scaling law：OCR 斜率 0.1817、grounding 0.0785；子类 loss 与下游指标局部 log-linear"
+    ],
+    "derivations": [
+     "log L=-a log D+b；loss 减半需 2^{1/a} 倍数据（OCR ≈45×、grounding ≈6,800×）",
+     "每类上限 c 下稀有类有效 epoch 与常见类多样性的权衡"
+    ],
+    "prerequisites": [
+     "CLIP/SigLIP 基础（vision-encoder 调研）"
+    ],
+    "key_sources": [
+     "ShareGPT4V 2311.12793",
+     "DenseFusion-1M 2407.08303",
+     "Molmo/PixMo 2409.17146",
+     "CapsFusion 2310.20550",
+     "Recap-DataComp 2406.08478",
+     "MMC4 2304.06939",
+     "OBELICS 2306.16527",
+     "OmniCorpus 2406.08418",
+     "MINT-1T 2406.11271",
+     "MM1 2403.09611",
+     "Seed1.5-VL 2505.07062 §3.1, §3.3",
+     "LLaVA-OV-1.5 2509.23661 §3.1"
+    ],
+    "source_quality": "充足",
+    "figures": [
+     "分域 loss 幂律双直线与「减半」水平线",
+     "交错数据集规模对照"
+    ]
+   },
+   {
+    "title": "VLM benchmark 各测什么、怎么打分：从 MMMU 到 POPE 的构造与公式",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "按能力分簇（Cambrian：General / Knowledge / Chart&OCR / Vision-Centric）",
+     "MMMU 11.5K/30 学科/183 子领域；MMMU-Pro 过滤+10 选项+vision-only；MMBench 3,217 题 20 能力；MathVista 6,141（testmini 1,000）",
+     "OCRBench 1000 题、OCRBench v2 10,000 题；DocVQA ANLS；ChartQA 5% 容差；AI2D 5,000 图",
+     "POPE 三种负采样；HallusionBench aAcc/fAcc/qAcc；Video-MME 链接 video 调研",
+     "每个指标的随机基线"
+    ],
+    "derivations": [
+     "CircularEval 随机通过率 (1/N)^N=0.39%（4 选项），能力 p 时为 p^N",
+     "ANLS 定义与 τ=0.5",
+     "POPE 永远答 yes 得 F1≈0.667",
+     "MMMU-Pro 随机基线 25%→10%"
+    ],
+    "prerequisites": [
+     "无"
+    ],
+    "key_sources": [
+     "MMMU 2311.16502",
+     "MMMU-Pro 2409.02813",
+     "MMBench 2307.06281",
+     "MathVista 2310.02255",
+     "OCRBench 2305.07895",
+     "OCRBench v2 2501.00321",
+     "DocVQA 2007.00398",
+     "ST-VQA 1905.13648",
+     "ChartQA 2203.10244",
+     "AI2D 1603.07396",
+     "POPE 2305.10355",
+     "HallusionBench 2310.14566",
+     "Cambrian-1 2406.16860"
+    ],
+    "source_quality": "充足",
+    "figures": [
+     "CircularEval 示意",
+     "各 benchmark 规模与指标速查表"
+    ]
+   },
+   {
+    "title": "VLM 分数为什么不可信：不看图可答、答案抽取、judge 与污染",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "不看图可答：MMStar（GeminiPro 不看图 MMMU 42.9%）、MG/ML 指标；Cambrian 开关视觉分差 <5%；DatBench VQA-v2 超 70% 可盲答",
+     "MCQ 猜测与位置偏置：CircularEval；DatBench MCQ 改生成式最多掉 35%、错标最多 42%",
+     "答案抽取：VLMEvalKit 先精确匹配再 LLM 抽取；MMBench GPT-4 与人一致 91.5%；GLM 用 box 特殊 token",
+     "judge：VLM judge 能排序不能打分（区间覆盖 40%–70% 分值范围）；不同论文 judge 版本不同",
+     "污染：MM-Detect 单模态/跨模态；FineVision SSCD≥0.95，基线 2.15–3.05% 污染、去掉后掉 2.7–3.7pp",
+     "复现清单：prompt、抽取器、解码参数、thinking 预算、本地测 vs leaderboard"
+    ],
+    "derivations": [
+     "MG=S_v−S_wv，ML=max(0,S_wv−S_t)",
+     "污染率与掉分的比较"
+    ],
+    "prerequisites": [
+     "benchmark 构造与公式那篇"
+    ],
+    "key_sources": [
+     "MMStar 2403.20330",
+     "Cambrian-1 2406.16860 §3.1",
+     "DatBench 2601.02316",
+     "MMMU-Pro 2409.02813",
+     "VLMEvalKit 2407.11691",
+     "LMMs-Eval 2407.12772",
+     "MMBench 2307.06281 §4",
+     "MathVista 2310.02255",
+     "MM-Detect 2411.03823",
+     "FineVision 2510.17269 App. A.5",
+     "VLM Judges Can Rank but Cannot Score 2604.25235",
+     "Do VLMs See or Guess 2606.10400",
+     "GLM-4.5V 2507.01006"
+    ],
+    "source_quality": "充足",
+    "figures": [
+     "评测流水线与每一步的误差来源",
+     "各 benchmark 开/关视觉分差条形图"
+    ]
+   },
+   {
+    "title": "指令数据的规模化与清洗：从 LLaVA-665K 到 FineVision 24M",
+    "kind": "generic",
+    "priority": 2,
+    "points": [
+     "格式提示与 answer machine 现象（LLaVA-1.5、Cambrian 系统提示）",
+     "集合类数据集：Cauldron、Cambrian-7M、LLaVA-OV 3.2M+1.6M、MAmmoTH-VL 12M、FineVision 24.3M、Honey-15M、LLaVA-OV-1.5-Instruct 22M",
+     "清洗：InternVL2.5 少量噪声导致重复输出；LLM 打分；FineVision 四维 1–5 评分；SSCD 去重去污染",
+     "diversity first, then quality（Eagle 2）；20/20 VLM 只改数据 +11.7pp",
+     "反例：K2.5 zero-vision SFT、Qwen3-VL 纯文本蒸馏"
+    ],
+    "derivations": [
+     "去污染的阈值与掉分对照"
+    ],
+    "prerequisites": [
+     "预训练数据那篇"
+    ],
+    "key_sources": [
+     "LLaVA-1.5 2310.03744",
+     "Idefics2 2405.02246",
+     "Cambrian-1 2406.16860",
+     "LLaVA-OV 2408.03326",
+     "MAmmoTH-VL 2412.05237",
+     "FineVision 2510.17269",
+     "Bee 2510.13795",
+     "LLaVA-OV-1.5 2509.23661",
+     "Eagle 2 2501.14818",
+     "20/20 VLM 2605.11405",
+     "InternVL2.5 2412.05271 §4.3"
+    ],
+    "source_quality": "充足",
+    "figures": [
+     "指令数据集规模时间线"
+    ]
+   },
+   {
+    "title": "OCR、文档、图表与 grounding 数据从哪来：渲染、解析、代码合成",
+    "kind": "generic",
+    "priority": 3,
+    "points": [
+     "合成渲染、PDF 解析、QwenVL HTML 结构化目标",
+     "CoSyn 让 LLM 写渲染代码造文本密集图；MiniCPM-V 4.5 文字破坏梯度统一 OCR 与知识学习",
+     "规模：Qwen3-VL OCR 30M+3M PDF+4M 文档、GLM 220M OCR 图、Seed grounding 48M/41B",
+     "坐标格式三次变化只点到，细节链接 docs-grounding 调研"
+    ],
+    "derivations": [
+     "Seed OCR loss 幂律与 ChartQA/InfoVQA 的 log-linear 关系"
+    ],
+    "prerequisites": [
+     "预训练数据那篇"
+    ],
+    "key_sources": [
+     "Qwen2.5-VL 2502.13923",
+     "Qwen3-VL 2511.21631 §3.2",
+     "GLM-4.1V 2507.01006",
+     "Seed1.5-VL 2505.07062",
+     "CoSyn 2502.14846",
+     "MiniCPM-V 4.5 2509.18154"
+    ],
+    "source_quality": "中等：多为文字描述，少代码；与 docs-grounding-agents 调研重叠大，可并入预训练数据篇",
+    "figures": [
+     "文档数据管线示意"
+    ]
+   },
+   {
+    "title": "长上下文多模态训练：长度课程、长短回放与位置压缩",
+    "kind": "generic",
+    "priority": 3,
+    "points": [
+     "各家 8K→32K→128K/256K 的课程与每段 token 数",
+     "Kimi-VL 25% 长 + 75% 回放；Nemotron 复用 25%；Qwen3-VL S2 提高文本比例",
+     "InternVL3 V2PE（δ 从 1 到 1/256）与 llm 专栏 PI 的对照",
+     "Eagle 2.5 信息优先采样（先保全文本再降视觉）与渐进加长；LongVILA MM-SP 2M 上下文",
+     "系统侧链接 K3 第 7、8 篇"
+    ],
+    "derivations": [
+     "V2PE 位置递推公式",
+     "长度课程的 token 预算表"
+    ],
+    "prerequisites": [
+     "llm 专栏 RoPE 与长度外推"
+    ],
+    "key_sources": [
+     "Qwen3-VL 2511.21631",
+     "Kimi-VL 2504.07491",
+     "InternVL3 2504.10479 §2.1",
+     "Eagle 2.5 2504.15271",
+     "LongVILA 2408.10188",
+     "Nemotron Nano V2 VL 2511.03929"
+    ],
+    "source_quality": "中等；与 video 调研的长视频部分需要协调边界",
+    "figures": [
+     "长度课程阶梯图"
+    ]
+   },
+   {
+    "title": "七个开源 VLM 的训练配方逐项对照",
+    "kind": "model-case",
+    "priority": 2,
+    "points": [
+     "Qwen3-VL、InternVL3.5、Kimi-VL/K2.5、Seed1.5-VL、MiMo-VL、GLM-4.5V、LLaVA-OV-1.5 逐列对照：阶段与可训模块、总 token、最长序列、文本比例、loss 归一化、后训练",
+     "论文未写的照写「未说明」，不推断",
+     "可作为专栏索引页或训练阶段谱系篇的附录"
+    ],
+    "derivations": [
+     "各段 token 相加与 seq×batch×步数的上界估算"
+    ],
+    "prerequisites": [
+     "训练阶段谱系那篇"
+    ],
+    "key_sources": [
+     "Qwen3-VL 2511.21631",
+     "InternVL3.5 2508.18265",
+     "Kimi-VL 2504.07491",
+     "Kimi K2.5 2602.02276",
+     "Seed1.5-VL 2505.07062",
+     "MiMo-VL 2506.03569",
+     "GLM-4.5V 2507.01006",
+     "LLaVA-OV-1.5 2509.23661"
+    ],
+    "source_quality": "充足",
+    "figures": [
+     "对照表（可交互筛选）"
+    ]
+   },
+   {
+    "title": "动手：用 VLMEvalKit 和 lmms-eval 测同一个模型，分数差在哪",
+    "kind": "hands-on",
+    "priority": 3,
+    "points": [
+     "同一 checkpoint 在两个工具上跑 MMBench、MMMU、OCRBench、POPE",
+     "逐项切换 prompt 模板、精确匹配 vs LLM 抽取、CircularEval、max tokens、thinking 开关",
+     "记录每一项带来的分差"
+    ],
+    "derivations": [],
+    "prerequisites": [
+     "benchmark 构造篇",
+     "评测陷阱篇"
+    ],
+    "key_sources": [
+     "open-compass/VLMEvalKit",
+     "EvolvingLMMs-Lab/lmms-eval",
+     "VLMEvalKit 2407.11691",
+     "LMMs-Eval 2407.12772"
+    ],
+    "source_quality": "工具开源；需要 GPU 与 judge API，默认抽取模型版本未核",
+    "figures": [
+     "分差瀑布图"
+    ]
+   }
+  ],
+  "scope_judgments": [
+   "多模态 RL（GRPO/GSPO/SAPO/RLCS/MORL、奖励设计、thinking）只作为训练阶段之一出现；算法细节归推理/RL 子领域（scratchpad 已有 vlmrl 调研）",
+   "视觉编码器预训练（SigLIP、AIMv2、MoonViT NTP）与图像 token 数公式归 vision-encoder 子领域；本篇只讲编码器在 VLM 阶段里冻还是训",
+   "loss 归一化（token/样本/平方根平均）和 packing 本质上是 LLM 通用知识，但 llm 专栏目前没有对应文章，而且这个问题是 VLM 的长度异质让它变成刚需的（InternVL2.5 首提 square averaging）。建议在本专栏写通用推导、VLM 的例子，并在 llm 专栏的 SFT 文章（如果以后写）里反向链接",
+   "异构并行（ViT 用 ZeRO-DP、LLM 用 4-D 并行）、视觉负载均衡、EPD/DvD 部署归系统子领域，本篇只给一句话和链接",
+   "统一理解与生成的模型（Chameleon、Emu3.5、BAGEL、Meta 物理论文的生成部分）归生成子领域；本篇只取它们关于数据配比和遗忘的结论",
+   "视频专属数据与 benchmark（Molmo2 视频集、LLaVA-OV-2 codec、Video-MME 细节）归 video 子领域，本篇只在数据集合与评测总表里列名",
+   "OCR/文档/grounding 数据那篇与 docs-grounding-agents 重叠较大，优先级降到 3，可并入预训练数据篇的一节",
+   "单个模型的配方细节按规则不在知识专栏展开；「七模型对照」只做表格索引，具体改动链接各自连载"
+  ],
+  "overlaps_existing": [
+   "Kimi K3 第 6 篇（kimi-k3-06-vision-and-parts，pubDate 2026-09-05）：MoonViT-V2 从零用 NTP 训、原生多模态预训练。在「原生多模态四种意思」和训练阶段谱系中引用，不重讲",
+   "Kimi K3 第 7、8 篇：大图动态上下文并行、ViT 计算塞进流水线气泡。长上下文篇与 packing 篇的系统部分链接过去",
+   "DeepSeek-V4.1 第 7 篇（规划中）：DeepSeek-ViT 两阶段训练（SigLIP 对比 + 接 MoE 自回归），以及分模态 bias / bias_vl 负载均衡。训练阶段谱系引用前者；「模态竞争」一节用一句话链接后者，作为 MoE 层面的对策",
+   "DeepSeek-V4.1 第 8 篇的 EPD 分离，以及 InternVL3.5 的 DvD：属于系统专题，本子领域不展开",
+   "llm 专栏 scaling law 笔记（drafts/llm-arch/refs/scaling-laws.md §2.2 C≈6ND、§2.6 最优分配推导）：NMM scaling law 与 token 账本直接引用",
+   "llm 专栏 RoPE 与长度外推笔记（PI/NTK/YaRN）：V2PE 对照时摆出 PI 公式",
+   "llm 专栏 FlashAttention 笔记（varlen / cu_seqlens）：packing 的注意力掩码部分引用",
+   "llm 专栏显存账本与 DP/ZeRO：梯度累积与 DP 下 loss 全局归一化的背景",
+   "兄弟调研 vision-encoder.md：token 数公式、ViT FLOPs、encoder-free（篇 G）；docs-grounding-agents.md：坐标写法（A1）、OCR 解析模型；video.md：Video-MME 等视频 benchmark、长视频 token 预算"
+  ],
+  "newest_2025_2026": [
+   "2025-08-25 InternVL3.5（2508.18265）：原生预训练约 250B token、文本:多模态 1:2.5、32K；SFT 56M/130B、1:3.5；Cascade RL（MPO→GSPO）",
+   "2025-09-16 MiniCPM-V 4.5（2509.18154）：给文档文字区域加不同强度的破坏，同一份数据兼做 OCR 与知识学习",
+   "2025-09-29 LLaVA-OneVision-1.5（2509.23661）：85M 概念均衡中训数据、22M 指令、离线 packing 11×、1.6 万美元预算",
+   "2025-10-15 Bee / Honey-Data-15M（2510.13795，ICLR 2026）：15M QA 清洗 + 短/长双层 CoT",
+   "2025-10-20 FineVision（2510.17269）：24.3M 样本；SSCD 对 66 个 benchmark 去污染；污染率 1.02% vs 基线 2.15–3.05%",
+   "2025-11-06 Nemotron Nano V2 VL（2511.03929）：单独的代码 SFT 文本恢复阶段（1M 样本 / 15B token）；最长序列 311,296",
+   "2025-11-26 Qwen3-VL 技术报告（2511.21631）：四段预训练到 262K；平方根归一化的 per-token loss；坐标改回 [0,1000]",
+   "2025-12 GLM-4.6V：长上下文段扩到 131,072（2507.01006 更新版）",
+   "2026-01-05 DatBench（2601.02316）：不看图可答最多 70%、错标最多 42%、MCQ 改生成式最多掉 35%",
+   "2026-01-15 Molmo2（2601.10611）：token 权重策略、DP 二维 packing + message tree 15×、不蒸馏闭源的视频数据",
+   "2026-02 Kimi K2.5（2602.02276）：15T 联合预训练；固定预算下早注入 10% 视觉最优；zero-vision SFT；视觉 RL 提升文本 benchmark",
+   "2026-02 Qwen3.5（HF model card）：early fusion 训练多模态 token，与 Qwen3 文本能力持平且超过 Qwen3-VL；不再单独出 VL 版",
+   "2026-04-28 VLM Judges Can Rank but Cannot Score（2604.25235）：VLM judge 打分区间覆盖 40%–70% 分值范围",
+   "2026-05-12 20/20 Vision Language Models（2605.11405）：固定架构与算力，只改数据，20 个 benchmark 平均 +11.7pp",
+   "2026-05-25 Toward Native Multimodal Modeling: A Roadmap（2605.25343）：给「原生」下形式定义",
+   "2026-06-09 Do VLMs See or Guess?（2606.10400）：控制问法看文本先验依赖，去图后开源模型掉到 1–9%",
+   "2026-07-01 Rosetta（2607.00293）：新模态加入时的遗忘，共享专家 + 模态插件专家 + 动量正交投影",
+   "2026-08-05 Towards Physics of Multimodal Pretraining（2608.05000，Meta FAIR）：早统一优于晚对齐、vision laziness、L70/U25/G5 配比"
+  ],
+  "misconceptions": [
+   "「训练了 4.1T token」不等于 4.1T 有监督 token：Qwen2-VL 明说累计 token 含图像 token，只监督文本 token",
+   "「原生多模态」至少有四种意思：无编码器的 early fusion（Apple NMM）；单阶段联合但从预训练 LLM 初始化（InternVL3）；LLM 预训练期就混视觉 token、仍有 ViT（Llama 4、K2.5、Qwen3.5）；ViT 从零用 NTP 训（K3）",
+   "加视觉不一定掉文本：VILA 交错数据只掉约 5% 且可恢复，NVLM 文本 SFT 后数学/代码 +4.3，K2.5 视觉 RL 抬升 MMLU-Pro。但 Nemotron Nano V2 VL 混了文本推理数据，LiveCodeBench 仍明显下降",
+   "VL 模型文本分数超过同尺寸 LLM，不能证明多模态训练提升了文本能力：后训练不同，Qwen3-VL 做了纯文本蒸馏",
+   "不存在普适的文本比例：公开数字从 5%（Seed）到 70%（DeepSeek-VL）到约 90%（K2.5）。阶段长度和注入时机比比例本身更关键",
+   "token 平均不是天然正确：长度异质时长回答主导梯度；平方根平均只是折中；归一化必须跨梯度累积与 DP 全局做",
+   "冻结 LLM 不总是更好：VILA 发现冻结伤 in-context learning；Idefics2 发现解冻时 fully autoregressive 优于 cross-attention",
+   "数据不是越多越好：InternVL2.5 发现少量噪声就会导致重复输出；Seed 重采样后的 15M 在稀有类上远超随机 46M",
+   "SFT 不一定要多模态数据：K2.5 的 zero-vision SFT 与 Qwen3-VL 的纯文本蒸馏都能提升视觉推理",
+   "MMMU 主要测知识与推理，不主要测视觉：开关视觉分差 <5%，GeminiPro 不看图 42.9%",
+   "不同论文的同名 benchmark 分数不能直接比：抽取器、CircularEval、prompt、解码参数、thinking 预算、judge 版本都不同",
+   "POPE F1 高不等于幻觉少：永远答 yes 也能得 F1≈0.667，要同时看 yes 比例",
+   "V2PE 与 PI 不是一回事：V2PE 只缩视觉 token 的步长，训练时随机、推理时按长度选"
+  ],
+  "open_questions": [
+   "Qwen3.5 的视觉数据比例与是否保留对齐阶段：qwen.ai 博客正文未取到，只有 model card 一句话",
+   "Llama 4 在 LMArena 用实验版本的争议未取到一手资料，正文不要用",
+   "Molmo2 √n 权重是 per-token 还是 per-example（PDF 排版断开为「4 / √n」），需看 allenai/molmo 代码",
+   "InternVL2.5 Table 3 列与阶段的对应（78B=76B+44B）是按正文推断，需对照 PDF 表头",
+   "LLaVA-OV-1.5 仓库似乎更名为 EvolvingLMMs-Lab/LLaVA-OneVision-2，未核实",
+   "LLaVA-OV-1.5 逆频率概念采样里，多个概念的权重怎么合并，论文没写",
+   "Qwen2.5-VL 原来是 per-sample loss 的说法只出自 Qwen3-VL 报告，2.5 的报告本身没写",
+   "Kimi K2.5 Table 1 的视觉总占比 v 论文没给，v=10% 是自洽性推断",
+   "各家文本比例口径（token/样本/文档）无法统一换算",
+   "VLMEvalKit 与 lmms-eval 当前的默认抽取/judge 模型版本未核",
+   "GLM-4.6V 没有独立技术报告，106B-A12B / 9B Flash 等信息来自搜索摘要转述的 HF 文档"
+  ]
+ },
+ {
+  "key": "vlm-rl-reasoning",
+  "file": "/home/ljb/JavaZeroo.github.io/drafts/mm/survey/vlm-rl-reasoning.md",
+  "one_line": "会 GRPO/PPO 的人把 RL 搬到 VLM 上，优化器基本不用改，要重新解决的是三件事：视觉答案（框、点、字符串、数量）的奖励怎么写才不被钻空子；哪些题会让 group 没有梯度，哪些题不看图也能答对；模型在长 CoT 和工具调用里是否真的在用视觉证据。",
+  "candidate_posts": [
+   {
+    "title": "多模态 RL 配方两年演化：从 R1 式复现到文本-视觉联合 RL",
+    "kind": "lineage",
+    "priority": 1,
+    "points": [
+     "三个阶段：2025Q1–Q2 R1 式复现（Visual-RFT、Vision-R1、VL-Rethinker、Perception-R1、NoisyRollout）；2025 中工业配方（k1.5、Seed1.5-VL、MiMo-VL、GLM-4.1V、InternVL3.5）；2025-11 起联合文本-视觉 RL 加 agentic（Qwen3-VL、Step3-VL-10B、K2.5、GLM-5V-Turbo、Keye-VL-2.0）",
+     "十家配方对照：算法、KL/熵、奖励构成、筛题窗口、ViT 冻结与否",
+     "主线：优化器不是重点，重点是奖励、筛题，以及感知证据有没有被用上",
+     "按 post-style 的 overview.md 要求写主线，不罗列"
+    ],
+    "derivations": [
+     "Seed1.5-VL 共享 critic：两路奖励都归一到 [0,1]，按 prompt 类型设不同 KL",
+     "K2.5 的 token 级 log-ratio 掩码与 PPO clip 对比",
+     "InternVL3.5 Cascade RL 的 GPU 时账（0.3K/5.5K/11.0K/5.8K h 对应 56.3/57.3/58.2/60.3）"
+    ],
+    "prerequisites": [
+     "GRPO/PPO/GSPO",
+     "长 CoT 冷启动"
+    ],
+    "key_sources": [
+     "Kimi k1.5 arXiv:2501.12599",
+     "Seed1.5-VL arXiv:2505.07062 §4",
+     "MiMo-VL arXiv:2506.03569 §3",
+     "GLM-4.1V/4.5V arXiv:2507.01006 §5",
+     "InternVL3.5 arXiv:2508.18265 §2.3, Table 16",
+     "Qwen3-VL arXiv:2511.21631 §4.4–4.5",
+     "Step3-VL-10B arXiv:2601.09668 §3.2",
+     "Kimi K2.5 arXiv:2602.02276 §2.2, §4.4",
+     "GLM-5V-Turbo arXiv:2604.26752",
+     "Keye-VL-2.0 arXiv:2606.10651 §4.2"
+    ],
+    "source_quality": "充足：各家技术报告原文都已读，超参与表格数字可回查；Keye-VL 1.5、Ovis2.5、Seed2.0 的 RL 细节未读",
+    "figures": [
+     "配方时间线（2025-01 到 2026-08，三阶段分色）",
+     "PPO clip 与 K2.5 log-ratio 掩码的梯度区域图",
+     "Cascade RL 的 GPU 时-分数散点"
+    ]
+   },
+   {
+    "title": "视觉任务的可验证奖励：IoU、匈牙利匹配、编辑距离各自被怎样钻空子",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "IoU → GIoU（MiMo-VL）→ 阈值计数（GLM）→ soft F1 加匈牙利匹配（Perception-R1、K2.5）→ 重复框惩罚（Keye-VL-2.0 式 8）",
+     "OCR 用归一化编辑距离；计数用绝对差或精确匹配；点用高斯距离；分割把多边形转成 mask 再算 IoU",
+     "hack 实例：GLM 计数题答「0 到 10 之间的某个正确数字」，骗过 LLM 奖励模型；一个任务的奖励漏洞拖垮所有领域；刷框；选择题与易猜题产生假阳性（k1.5 N=8）",
+     "自监督可验证任务作为数据来源：Visual Jigsaw、ViCrit、SSL-R1、Vision-Zero、Seed 的找不同"
+    ],
+    "derivations": [
+     "IoU 与 GIoU 的定义，以及框不相交时的梯度方向信息",
+     "多目标奖励写成二分图最大权匹配（匈牙利算法）",
+     "max(|预测|,|GT|) 作分母为什么能防刷框",
+     "Visual-RFT 置信度奖励在期望上的含义（需推严）"
+    ],
+    "prerequisites": [
+     "检测框格式与 IoU"
+    ],
+    "key_sources": [
+     "GLM-4.1V arXiv:2507.01006 §5.2 Table 1",
+     "Perception-R1 arXiv:2504.07954 §4.2",
+     "Visual-RFT arXiv:2503.01785 §3",
+     "Kimi K2.5 arXiv:2602.02276 §4.4.2",
+     "Keye-VL-2.0 arXiv:2606.10651 式(8), §4.2.3",
+     "Seed1.5-VL arXiv:2505.07062 §4.3"
+    ],
+    "source_quality": "充足；GLM Table 1 的分母指预测框还是 GT 框未核实",
+    "figures": [
+     "预测框平移时 IoU、GIoU、阈值奖励的曲线",
+     "多刷框时召回式分母与 max 分母的得分对比"
+    ]
+   },
+   {
+    "title": "哪些题会让 GRPO 学不到东西：零优势概率、过滤窗口与不看图也能答的题",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "P0=p^G+(1-p)^G 的表格；G=16、p=0.9 时 18.5% 的组整组浪费",
+     "各家过滤窗口：Seed 0<acc≤0.75，Qwen3-VL 删 >0.9，InternVL3.5 保留 0.2–0.8，Step3 用 24 条 rollout 判 some-accept",
+     "在线补救：GLM 的过采样系数 1/(1-r) 取 EMA，VL-Rethinker 的 SSR，R1V2 的 SSB，MMR1 的 VAS",
+     "防捷径：删文本可解题、选择题改开放式、k1.5 删不写 CoT 也能猜中的题"
+    ],
+    "derivations": [
+     "零优势概率 P0(p,G)",
+     "过采样比 1/(1-r)",
+     "SSR 回放概率与 PER 同形",
+     "OVS=P(1-P) 即 Bernoulli 方差；MMR1 的方差下界梯度定理放进结论框"
+    ],
+    "prerequisites": [
+     "GRPO advantage"
+    ],
+    "key_sources": [
+     "VL-Rethinker arXiv:2504.08837 §3.1–3.2",
+     "Skywork R1V2 arXiv:2504.16656 §3.3.2",
+     "MMR1 arXiv:2509.21268 §3–4",
+     "GLM-4.1V arXiv:2507.01006 §5.3.1",
+     "Seed1.5-VL arXiv:2505.07062 §4.3.1",
+     "Qwen3-VL arXiv:2511.21631 §4.4.1",
+     "k1.5 arXiv:2501.12599 §2.1"
+    ],
+    "source_quality": "充足",
+    "figures": [
+     "P0 对 p 的曲线（G=8/16/24），叠加各家过滤窗口色带"
+    ]
+   },
+   {
+    "title": "CoT 越长越不看图：视觉注意力稀释的推导、诊断与补救",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "现象：推理模型幻觉更多（RH-Bench）；推理到一半去掉图像只掉约 2%（TVC）；GRPO 模型 67% 的错误来自感知（PAPO）",
+     "推导：softmax 分母随文本历史增长，视觉注意力质量约按 1/L 衰减",
+     "诊断：遮图、去图、RH-AUC",
+     "补救：改目标（PAPO、PEARL、MoCA、V-Rubrics）；改 advantage（VGPO）；改输入（TVC、NoisyRollout）；改结构（PVM）；改长度（长度奖励、混合模式）"
+    ],
+    "derivations": [
+     "视觉注意力质量 a_v(L)=S_v/(S_v+S_t(L))（我的推导，PVM 摘要给出同样的结论）",
+     "PAPO 的 KL_prcp 用 k3 估计 r-log r-1≥0，最大化无上界会被 hack，用 Double Entropy 修补",
+     "RH-AUC 的梯形积分定义"
+    ],
+    "prerequisites": [
+     "注意力 softmax（站内 attention 谱系）",
+     "GRPO"
+    ],
+    "key_sources": [
+     "More Thinking, Less Seeing? arXiv:2505.21523",
+     "TVC arXiv:2503.13360 §2.1",
+     "PAPO arXiv:2507.06448 §3, 附录 O",
+     "PEARL arXiv:2511.18437",
+     "VGPO arXiv:2604.09349",
+     "Persistent Visual Memory arXiv:2605.00814",
+     "MoCA arXiv:2605.14054"
+    ],
+    "source_quality": "充足；VGPO、PVM、MoCA 只读了摘要，写之前要读正文",
+    "figures": [
+     "视觉注意力质量随生成长度衰减的曲线，标注实证位置",
+     "PAPO 双前向示意（原图与遮掉 60% patch 的图）"
+    ]
+   },
+   {
+    "title": "thinking with images 的 RL：工具调用让 MDP 多了观察 token、上下文预算和截断",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "o3 的公开描述：用工具变换输入图像，V* 95.7%；官方列出的局限",
+     "MDP 与 loss mask（环境返回的 token 不参与梯度）",
+     "token 预算：Qwen2.5-VL 每个 token 覆盖 28×28 像素，12,845,056 像素对应 16,384 token；Mini-o3 把每图上限降到 2M 像素以腾出轮数",
+     "截断轨迹两种处理：GLM 的 force answering 与 Mini-o3 的 over-turn masking",
+     "工具奖励三种写法：DeepEyes 条件奖励；Pixel Reasoner 由 Lagrangian 松弛得到的 curiosity 奖励；Qwen3-VL 的目标调用次数",
+     "温度与 off-policy：Thyme 的 GRPO-ATS、NoisyRollout",
+     "评测诚实性：Self-Correction Mirage"
+    ],
+    "derivations": [
+     "over-turn masking A'_i=M_i·A_i，以及截断给 0 分为什么产生负 advantage 偏置",
+     "Pixel Reasoner 的约束优化经 Lagrangian 松弛得到修正奖励（式 1–5）",
+     "DeepEyes 条件工具奖励与无条件奖励的对比",
+     "token 账：N≈HW/28²，V* 平均 2246×1582 约 4,532 token"
+    ],
+    "prerequisites": [
+     "篇 3",
+     "vision-encoder 调研的 token 公式"
+    ],
+    "key_sources": [
+     "OpenAI Thinking with images（2025-04-16）",
+     "DeepEyes arXiv:2505.14362 §3.2, §4.3",
+     "Mini-o3 arXiv:2509.07969 §3.2–3.3, Table 1",
+     "Pixel Reasoner arXiv:2505.15966 §4",
+     "Thyme arXiv:2508.11630 §4.3",
+     "Qwen3-VL arXiv:2511.21631 §4.5",
+     "DeepEyesV2 arXiv:2511.05271",
+     "arXiv:2606.13156",
+     "Qwen2.5-VL HF preprocessor_config.json"
+    ],
+    "source_quality": "充足；GLM-4.6V、Gemini 3 Flash Agentic Vision 只有新闻或博客，训练细节未公开",
+    "figures": [
+     "一条轨迹的 token 账本时间线，标出 32K 上限",
+     "over-turn masking 前后的 advantage 对比",
+     "三种工具奖励下工具调用次数的训练曲线示意（只画定性趋势）"
+    ]
+   },
+   {
+    "title": "从 o3 到 Agentic Vision：thinking with images 一年半的复现谱系",
+    "kind": "lineage",
+    "priority": 2,
+    "points": [
+     "三条线：工具调用（DeepEyes、Mini-o3、Thyme、DeepEyesV2）；潜空间视觉 token（Mirage、LVR、DeepLatent）；生成图像（Thinking with Generated Images、MoTiF）",
+     "各个开源复现分别补了 o3 的哪一块：多轮、代码、搜索",
+     "工业模型：Qwen3-VL、GLM-4.6V、K2.5、Gemini 3 Flash",
+     "2026 年的新方向：MAPO、Foveated Reasoning、SPARC"
+    ],
+    "derivations": [
+     "不引入新公式，引用篇 6"
+    ],
+    "prerequisites": [
+     "篇 6"
+    ],
+    "key_sources": [
+     "arXiv:2506.23918（综述）",
+     "arXiv:2505.14362",
+     "arXiv:2509.07969",
+     "arXiv:2508.11630",
+     "arXiv:2511.05271",
+     "arXiv:2606.00562",
+     "arXiv:2604.06777",
+     "arXiv:2604.21079",
+     "arXiv:2602.06566"
+    ],
+    "source_quality": "充足；部分工业模型细节未公开；可与篇 6 合并",
+    "figures": [
+     "thinking with images 谱系时间线（三条线分色）"
+    ]
+   },
+   {
+    "title": "多模态偏好对齐降幻觉：Fact-RLHF、DDPO、RLAIF-V、mDPO 各改了哪一项",
+    "kind": "generic",
+    "priority": 2,
+    "points": [
+     "幻觉的来源之一：SFT 数据里图文不一致",
+     "四个改动对应四个问题：奖励模型看不到事实（Fact-RLHF）；整句偏好太粗（DDPO）；标注太贵（RLAIF-V）；DPO 不看图（mDPO 的 unconditional preference）",
+     "MPO 三项损失：DPO、BCO、SFT，权重 0.8/0.2/1",
+     "这些方法今天在流水线里的位置：InternVL3.5 Cascade 第一段、R1V2、MiniCPM-V 4.5"
+    ],
+    "derivations": [
+     "DDPO 的加权对数概率，N=|y_u|+γ|y_c|",
+     "mDPO 的条件偏好损失：回答不变，只换图",
+     "MPO 三项加权"
+    ],
+    "prerequisites": [
+     "DPO"
+    ],
+    "key_sources": [
+     "LLaVA-RLHF arXiv:2309.14525",
+     "RLHF-V arXiv:2312.00849 §3.1",
+     "RLAIF-V arXiv:2405.17220",
+     "mDPO arXiv:2406.11839 §2.2, §3",
+     "MPO arXiv:2411.10442",
+     "Silkie arXiv:2312.10665",
+     "POVID arXiv:2402.11411"
+    ],
+    "source_quality": "充足",
+    "figures": [
+     "DPO 与 mDPO 的偏好对构造对比"
+    ]
+   },
+   {
+    "title": "感知任务不需要长思考：RL 让 grounding 和 OCR 的回答变短",
+    "kind": "generic",
+    "priority": 2,
+    "points": [
+     "Perception-R1：感知任务上不思考更好",
+     "Step3-VL §5.2：推理任务的回答随训练变长，感知任务的回答变短；感知上的收益来自熵下降，把 Pass@N 收敛成 Pass@1",
+     "MiMo-VL：多任务混训时回答长度互相冲突",
+     "Stop Thinking, Start Looking；ECVGPO 对 grounding 熵的分析",
+     "混合长短模式：MiniCPM-V 4.5；Kimi-VL-2506 在 MMBench 上平均每答约 180 token"
+    ],
+    "derivations": [
+     "pass@k=1-(1-p)^k 与 sharpen 的关系"
+    ],
+    "prerequisites": [
+     "篇 3",
+     "篇 4"
+    ],
+    "key_sources": [
+     "arXiv:2504.07954 §5.2",
+     "arXiv:2601.09668 §5.2",
+     "arXiv:2506.03569 §5.3",
+     "arXiv:2607.14682",
+     "arXiv:2512.06726",
+     "arXiv:2509.18154"
+    ],
+    "source_quality": "中等：ECVGPO 与 Stop Thinking 只读了摘要；可作为一节并入篇 4",
+    "figures": [
+     "推理任务与感知任务的 rollout 长度曲线示意"
+    ]
+   },
+   {
+    "title": "多任务多模态 RL 的冲突：回答长度、奖励尺度与课程",
+    "kind": "generic",
+    "priority": 2,
+    "points": [
+     "MiMo-VL 的长度冲突",
+     "GLM：一个任务的奖励出错会拖垮全部；mix-all 只在 STEM、OCR & Chart、通用 VQA 三个领域优于单领域训练",
+     "GLM 的观察：RL 中的跨域干扰比 SFT 弱；冷启动多训 1000 步，RL 后两个 checkpoint 收敛到同一水平",
+     "不同任务的奖励都归一到 [0,1]：MiMo 的 RaaS、Seed 的共享 critic",
+     "Qwen3-VL 固定任务配比；K2.5 按能力而不按模态分域；Keye-VL-2.0 先训领域专家再蒸馏回主模型",
+     "GLM-5V-Turbo：RL 没覆盖到的能力可能下降"
+    ],
+    "derivations": [
+     "组内标准化为什么只能部分消除跨任务的奖励尺度差异（我的解读，写前需验证）"
+    ],
+    "prerequisites": [
+     "篇 3"
+    ],
+    "key_sources": [
+     "arXiv:2506.03569 §5.3",
+     "arXiv:2507.01006 §5.3.1, §6.3",
+     "arXiv:2604.26752 §2.3",
+     "arXiv:2602.02276 §4.4",
+     "arXiv:2606.10651 §4.2.3"
+    ],
+    "source_quality": "中等：多数结论是定性的，缺消融数字",
+    "figures": [
+     "GLM Fig. 6 式的跨域迁移热图（按原文数字重画）"
+    ]
+   },
+   {
+    "title": "动手：用 EasyR1 在 Geometry3K 上跑一次 VLM GRPO，跟踪图像在数据流里经过的每一步",
+    "kind": "hands-on",
+    "priority": 2,
+    "points": [
+     "multi_modal_data 的路径：dataset → vLLM rollout（_process_multi_modal_data；min/max_pixels 默认 262,144/4,194,304）→ actor 前向时重算 ViT",
+     "纯文本 batch 也做一次 dummy ViT 前向（inputs_embeds += 0.0 * image_embeds.mean()），我推测是为了避免 FSDP 挂起，待核实",
+     "freeze_vision_tower 默认 false；math.py 里的格式奖励正则，format_weight=0.1；默认 n=5，KL 系数 1e-2"
+    ],
+    "derivations": [
+     "一个 step 的 token 账：prompt 里的图像 token 加回答 token"
+    ],
+    "prerequisites": [
+     "篇 3"
+    ],
+    "key_sources": [
+     "github.com/hiyouga/EasyR1 commit 602a128（2026-09-19）：verl/models/transformers/qwen2_vl.py、verl/workers/rollout/vllm_rollout_spmd.py、examples/config.yaml、examples/reward_function/math.py"
+    ],
+    "source_quality": "代码齐全，本地已 clone；dummy forward 的原始动机还没找到出处",
+    "figures": [
+     "带图的 GRPO 一步数据流（与篇 1、6 共用）"
+    ]
+   },
+   {
+    "title": "多模态奖励模型：判别式、生成式、过程式与 rubric",
+    "kind": "generic",
+    "priority": 3,
+    "points": [
+     "VisualPRM：Best-of-N 让 InternVL2.5-78B 平均 +5.9",
+     "Seed1.5-VL 的生成式 RM 比 Bradley-Terry RM 更稳",
+     "K2.5 准备多套 GRM rubric 防 hack；Step3-VL 的 GenRM 拿教师回答做对比",
+     "V-Rubrics 把参考答案拆成原子命题打部分分；Skywork-VL Reward；VL-RewardBench"
+    ],
+    "derivations": [
+     "BT 损失与生成式 RM 的概率读出",
+     "rubric 部分分怎么聚合"
+    ],
+    "prerequisites": [
+     "文本 RLHF 奖励模型"
+    ],
+    "key_sources": [
+     "arXiv:2503.10291",
+     "arXiv:2505.07263",
+     "arXiv:2411.17451",
+     "arXiv:2505.07062 §4.2",
+     "arXiv:2602.02276 §4.4.2",
+     "arXiv:2601.09668 §3.2.2",
+     "arXiv:2608.25580"
+    ],
+    "source_quality": "中等：多家只有定性描述",
+    "figures": [
+     "三类奖励模型的输入输出对比"
+    ]
+   },
+   {
+    "title": "多模态 RL 的系统账：带图 rollout、ViT 重算与按视觉 token 装箱",
+    "kind": "generic",
+    "priority": 3,
+    "points": [
+     "GLM-5V-Turbo §2.4 的四项改造：统一 Gym、奖励系统解耦、ViT 重算加 offload、按序列长度和 ViT token 数联合装箱",
+     "Step3-VL 冻结编码器能省掉什么",
+     "与站内 K3 第 7、8、10 篇和 V4.1 第 8 篇（EPD）只做引用"
+    ],
+    "derivations": [
+     "ViT 激活随图像数线性增长的显存账"
+    ],
+    "prerequisites": [
+     "站内并行与显存篇"
+    ],
+    "key_sources": [
+     "arXiv:2604.26752 §2.4",
+     "arXiv:2601.09668 §3.2",
+     "arXiv:2505.07062 §5.1.1"
+    ],
+    "source_quality": "偏少：只有 GLM-5V-Turbo 写得细；建议并入篇 1 或篇 10",
+    "figures": [
+     "多模态 RL 流水线的阶段重叠示意"
+    ]
+   }
+  ],
+  "scope_judgments": [
+   "文本 RL 算法本身（GRPO、PPO、DAPO、GSPO、SAPO、mirror descent）不进本专栏，读者已懂；只写多模态带来的差异，例如 GLM 观察到 VLM 的 KL 比文本模型涨得快",
+   "图像生成侧的 RL（Flow-GRPO、DanceGRPO、生成奖励模型）归生成子领域；本篇只在交错生成推理（MoTiF）处提一句",
+   "视频 RL（Video-R1 的 T-GRPO）和 omni RL（Qwen3.5-Omni）归视频和 omni 子领域；T-GRPO 打乱帧顺序与 PAPO 遮图是同一思路，可以一句话连起来",
+   "GUI agent 和具身 RL 只作为多任务 RL 的一个任务出现，不单独成篇，避免和 agent 方向重叠",
+   "各家模型的配方只放进对照表和谱系文，不写单模型连载式的深挖（符合「知识类专栏讲通用机制」）",
+   "系统侧内容很薄（只有 GLM-5V-Turbo 写得细），且和 K3 系统篇重叠，建议并入总览或动手篇，不单列"
+  ],
+  "overlaps_existing": [
+   "K3 第 10 篇（RL 与服务）：co-located RL、partial rollout、参考模型借用梯度缓冲、沙箱。系统篇只引用，不重写",
+   "K3 第 6 篇（MoonViT-V2）、第 7、8 篇（ViT 切大图、ViT 塞进流水线气泡）；K3 refs 提到 K2.5 的 Decoupled Encoder Process：多模态 RL 系统篇引用",
+   "DeepSeek-V4.1 第 7 篇（DeepSeek-ViT 两阶段训练）、第 8 篇（EPD 分离部署）：只引用",
+   "llm 专栏 attention 谱系：注意力稀释推导时引用 softmax 基础",
+   "同目录 vision-encoder.md §2.1 的 token 数公式：thinking with images 的上下文预算直接引用，不重推",
+   "站内没有 GRPO/PPO/DAPO/GSPO 的独立文章：本专栏讲到算法时只能链外部论文，或建议 llm 专栏补一篇 GRPO 家族",
+   "Kimi k1.5 的 mirror descent 和长度惩罚属于文本 RL 内容，本专栏一句带过"
+  ],
+  "newest_2025_2026": [
+   "2025-07-01 GLM-4.1V-Thinking（后续版本加入 GLM-4.5V），arXiv:2507.01006：RLCS 课程采样；去掉 KL；force answering；报告了奖励 hack 实例",
+   "2025-07-08 PAPO，arXiv:2507.06448：Implicit Perception Loss；统计出 67% 的错误来自感知",
+   "2025-07-08 Skywork-R1V3，arXiv:2507.06167：RL 阶段 connector 必须可训，冻结就训崩",
+   "2025-08 InternVL3.5，arXiv:2508.18265：Cascade RL（离线 MPO 后接在线 GSPO），GPU 时约为纯 GSPO 两轮的一半",
+   "2025-08-15 Thyme，arXiv:2508.11630：用代码执行做 thinking with images；GRPO-ATS 给代码 token 用温度 0",
+   "2025-09-09 Mini-o3，arXiv:2509.07969：over-turn masking；训练时上限 6 轮，测试时外推到 32 轮",
+   "2025-09-16 MiniCPM-V 4.5，arXiv:2509.18154：长短推理混合 RL",
+   "2025-09-25 MMR1，arXiv:2509.21268：Variance-Aware Sampling",
+   "2025-11-07 DeepEyesV2，arXiv:2511.05271：代码加搜索；纯 RL 不稳，需要冷启动",
+   "2025-11-20 OpenMMReasoner，arXiv:2511.16334：874K SFT 加 74K RL 的全开源配方",
+   "2025-11-25 SAPO，arXiv:2511.20347；2025-11-26 Qwen3-VL，arXiv:2511.21631：SAPO 加 thinking with images 两阶段",
+   "2025-12-08 GLM-4.6V 发布原生多模态 function calling（新闻报道，论文细节未核实）",
+   "2026-01-14 Step3-VL-10B，arXiv:2601.09668：PPO+GAE；RL 全程冻结编码器，共 1,400 iter；感知任务回答随训练变短",
+   "2026-01-27 Gemini 3 Flash Agentic Vision（Google 博客）：Think–Act–Observe 循环加代码执行",
+   "2026-02-02 Kimi K2.5，arXiv:2602.02276：zero-vision SFT；视觉 RL 后 MMLU-Pro、GPQA 也上升",
+   "2026-04 VGPO arXiv:2604.09349、MAPO arXiv:2604.06777、Foveated Reasoning arXiv:2604.21079、SSL-R1 arXiv:2604.20705、GLM-5V-Turbo arXiv:2604.26752（30+ 任务联合 RL）",
+   "2026-05 Persistent Visual Memory arXiv:2605.00814、MoCA arXiv:2605.14054、DeepLatent arXiv:2606.00562",
+   "2026-06 Keye-VL-2.0 arXiv:2606.10651（GSPO；领域专家 RL 后蒸馏回主模型）；Self-Correction Mirage arXiv:2606.13156（迭代修框的增益来自预言机选择）",
+   "2026-07 VRRL arXiv:2607.02490；Stop Thinking, Start Looking arXiv:2607.14682",
+   "2026-08 PatternEval/PatternRL arXiv:2608.12781；V-Rubrics arXiv:2608.25580"
+  ],
+  "misconceptions": [
+   "「多模态 RL 就是把文本 GRPO 的输入换成带图的」：优化器基本不变，新问题在奖励、筛题、感知利用和多任务长度冲突",
+   "「长 CoT 对所有视觉任务都有帮助」：Perception-R1 发现感知任务不思考更好；Step3-VL 和 MiMo-VL 看到 RL 让感知任务的回答变短；推理模型的幻觉更多",
+   "「可验证奖励不会被 hack」：GLM 的计数题回答「0 到 10 之间的某个正确数字」骗过 LLM 奖励模型；Qwen3-VL 的模型只调一次工具来刷奖励；Keye 遇到刷框；选择题会产生假阳性",
+   "「thinking with images 意味着模型生成图像」：o3 的公开描述和主流开源复现都是用工具变换输入图像",
+   "「RL 之后模型就学会了看图」：PAPO 统计仍有 67% 的感知错误；TVC 推理到一半去图几乎不掉分；mDPO 发现多模态 DPO 可以完全不用图",
+   "「视觉 RL 必然伤文本能力」：K2.5 视觉 RL 后文本基准上升；GLM-5V 也报告 RL 没覆盖到的能力可能下降。结果取决于 RL 覆盖哪些任务",
+   "「VLM 上也能 zero-RL 出 aha」：只在 2B 模型的窄任务上复现过；工业配方都有冷启动；DeepEyesV2 的纯 RL 不稳",
+   "「截断的轨迹给 0 分就好」：这等于惩罚长思考和多轮探索；GLM 用 force answering 逼出答案，Mini-o3 用 over-turn masking",
+   "「迭代自我修正对 grounding 有效」：2026 年的 Self-Correction Mirage 指出增益来自预言机选择",
+   "「RL 时 ViT 当然冻结或当然训练」：两种做法都有；R1V3 的消融显示 ViT 可训有收益，connector 冻结会训崩"
+  ],
+  "open_questions": [
+   "各家 RL 阶段 ViT 是否训练：只确认了 Step3-VL 和 R1V2 冻结、R1V3 做了消融，其余未核实",
+   "GLM-4.1V grounding 奖励的分母是预测框总数还是 GT 框总数",
+   "Mini-o3 的组内均值和方差是否包含被掩掉的样本",
+   "Thyme 用温度 0 采样、NoisyRollout 用加噪图像生成 rollout，两者带来的重要性比率偏差在实现里怎么处理",
+   "EasyR1 dummy ViT 前向的原始动机（推测是防止 FSDP 挂起），需要找 commit 或 issue",
+   "RL 到底是提升了感知能力，还是只是 sharpen（Pass@N 收敛成 Pass@1）",
+   "感知步骤与推理步骤之间的信用分配：PEARL、MoCA、VGPO、V-Rubrics 哪条路线能规模化",
+   "潜空间视觉推理与工具调用两条路线的取舍",
+   "GLM-4.6V、Gemini Agentic Vision、o3 的训练细节没有公开",
+   "R1V2 同一篇里 SFT 的幻觉率出现 18.4% 和 12.1% 两个不一致的数字"
+  ]
+ },
+ {
+  "key": "video",
+  "file": "/home/ljb/JavaZeroo.github.io/drafts/mm/survey/video.md",
+  "one_line": "一段视频进模型变成多少 token、模型怎么知道「第几秒」、长视频和流式视频装不下时怎么压 token、怎么扩上下文、怎么管 KV，以及 benchmark 分数和系统开销该怎么读。",
+  "candidate_posts": [
+   {
+    "title": "一段视频进模型变成多少 token：帧采样、时间 patch 与预算公式",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "fps / 均匀 / 动态 fps 三种采样，Apollo 的消融结论：fps 采样更好，每帧 8–32 token 最优",
+     "qwen-vl-utils 两步：smart_nframes 定帧数，smart_resize 定每帧像素；temporal patch τ=2 在 patch embed 就把两帧合并",
+     "token 数公式 N=(n_f/τ)(H'/pm)(W'/pm)，每秒 token 数 r=(f_s/τ)·H'W'/(pm)^2",
+     "长视频下总 token 被钉在 0.9×MODEL_SEQ_LEN，拐点约 300 帧",
+     "HF Qwen3VLVideoProcessor 与 qwen-vl-utils 预算逻辑不同（总像素 vs 每帧封顶），视频 token 上限 12,288",
+     "Seed1.5-VL 的 81,920 预算与 {640…128} 每帧档位；LLaVA-Video SlowFast 公式；Gemini 每秒 token 账"
+    ],
+    "derivations": [
+     "n_f 的 clamp 与取整",
+     "每帧像素上限 P_max 与 N_video≈0.9·MODEL_SEQ_LEN 的推导",
+     "Seed1.5-VL 档位分配与 640 帧回退阈值（1 fps 下 128 s / 640 s）",
+     "SlowFast token 公式 ⌊T/s⌋⌊M/p²⌋+(T−⌊T/s⌋)⌊M/4p²⌋",
+     "Gemini D_max=C/(f_s·t_frame+r_audio)"
+    ],
+    "prerequisites": [
+     "llm 专栏 token/上下文概念",
+     "本专栏图像 patch 与 2×2 合并篇"
+    ],
+    "key_sources": [
+     "Qwen2-VL arXiv 2409.12191 §2.1",
+     "Qwen2.5-VL arXiv 2502.13923 §2.1",
+     "QwenLM/Qwen3-VL qwen-vl-utils/src/qwen_vl_utils/vision_process.py (smart_nframes, fetch_video)",
+     "transformers models/qwen3_vl/video_processing_qwen3_vl.py (smart_resize, cap_pixels_per_frame)",
+     "Seed1.5-VL arXiv 2505.07062 §2.2",
+     "LLaVA-Video arXiv 2410.02713 附录 A.2",
+     "Apollo arXiv 2412.10360 §4.1",
+     "Gemini API docs video-understanding / media-resolution"
+    ],
+    "source_quality": "充足：论文、qwen-vl-utils 与 transformers 代码、HF config 齐全",
+    "figures": [
+     "视频→token 流水线计数图（1 分钟/2 fps/448²）",
+     "时长→token 数分段曲线（多模型交互计算器）"
+    ]
+   },
+   {
+    "title": "模型怎么知道第几秒：帧序号、绝对时间 MRoPE 与文本时间戳",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "M-RoPE 的 (t,h,w) 三分量；Qwen2.5-VL 时间 ID 间隔 = tokens_per_second·τ/f_s，1 ID = 0.5 秒",
+     "chunked [16,24,24] 下时间轴最慢波长约 160 个 ID，80 秒以上的时间差混叠；VideoRoPE 的 198.7 与 V-NIAH-D",
+     "interleaved [24,20,20]（MRoPE-I）让时间轴拿到最低频，最慢波长约 2.5e7；VideoRoPE 的 LTA、对角布局、δ",
+     "Qwen3-VL 改用文本时间戳的两条理由（ID 稀疏、需各 fps 均匀数据）及代码落点：视频网格拆成 t=1、时间戳取 temporal patch 首末帧均值",
+     "TMRoPE：40/80/160 ms 一个 ID，等于音频编码器帧率；Qwen3.5-Omni 同时用 TM-RoPE 和文本时间戳",
+     "V2PE、HoPE 作为对照"
+    ],
+    "derivations": [
+     "t_k=⌊k·tokens_per_second·τ/f_s⌋",
+     "RoPE 波长 λ_i=2π·b^{2i/d} 代入两种 section 划分",
+     "interleaved 下标归属 i mod 3 规则与各轴最慢波长",
+     "音频 token 率与时间 ID 速率一致"
+    ],
+    "prerequisites": [
+     "drafts/llm-arch/refs/positional-encoding.md 的 RoPE 波长与 YaRN",
+     "本专栏 2D-RoPE / MRoPE 基础篇（若由图像篇覆盖，本篇只讲时间轴）"
+    ],
+    "key_sources": [
+     "Qwen2.5-VL arXiv 2502.13923 §2.1.3",
+     "transformers qwen2_5_vl/modeling_qwen2_5_vl.py::get_rope_index（main 与 v4.51.0 对照）",
+     "Qwen3-VL arXiv 2511.21631 §2.1, §2.3",
+     "transformers qwen3_vl/processing_qwen3_vl.py::replace_video_token, _calculate_timestamps; modeling_qwen3_vl.py::recomposition_frequencies",
+     "MRoPE-I arXiv 2510.23095",
+     "VideoRoPE arXiv 2502.05173",
+     "Qwen2.5-Omni arXiv 2503.20215; Qwen3-Omni arXiv 2509.17765; Qwen3.5-Omni arXiv 2604.15804",
+     "V2PE arXiv 2412.09616; HoPE arXiv 2505.20444"
+    ],
+    "source_quality": "充足；需核对 transformers main 中视频后文本起始位置的改动",
+    "figures": [
+     "三种时间位置布局对照（帧序号 / 0.5 s 每 ID / 文本时间戳 + TMRoPE 交错）",
+     "64 个频率对的 chunked vs interleaved 着色条带图"
+    ]
+   },
+   {
+    "title": "长视频 token 压缩的四个落点：像素、编码器、连接器、LLM",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "按流水线阶段分类：进 ViT 前（DiffFP、EVS、CodecSight）、ViT 内（3D conv、4 帧时间池化）、连接器（池化、Perceiver、3D-Resampler、HiCo/ToMe、LLaMA-VID 2 token）、LLM 内（FastV、DyCoke、PruneVid、FastVID、VideoLLM-MoD）、KV（Video-XL VST、Video-XL-2）",
+     "统一压缩率口径：原始 ViT patch 数 / 进 LLM token 数（Qwen 8×、Kimi 16×、MiniCPM-V 4.5 96×）",
+     "冗余判据：像素差、码流、特征相似、注意力、query",
+     "ViT 注意力成本：按 tube 分段 vs 4 帧联合（K2.5 约 4×）",
+     "剪 LLM token 不等于端到端加速"
+    ],
+    "derivations": [
+     "压缩率统一口径（如 6·(448/14)²/64=96）",
+     "ViT 注意力 FLOPs：(n_f/τ)S² vs (n_f/4)(4S)²",
+     "prefill N² 项随 fps 的变化"
+    ],
+    "prerequisites": [
+     "本专栏 P1（token 预算）",
+     "llm 专栏 FlashAttention、roofline"
+    ],
+    "key_sources": [
+     "综述 arXiv 2609.10355",
+     "EVS arXiv 2510.14624; Nemotron 3 Nano Omni arXiv 2604.24954",
+     "VideoLLaMA3 arXiv 2501.13106 §2.2",
+     "MiniCPM-V 4.5 arXiv 2509.18154 §2.1.1",
+     "InternVideo2.5 arXiv 2501.12386",
+     "FastVID arXiv 2503.11187; DyCoke arXiv 2411.15024; PruneVid arXiv 2412.16117; FastV arXiv 2403.06764",
+     "Video-XL arXiv 2409.14485; Video-XL-2 arXiv 2506.19225",
+     "transformers vision_utils.py::get_vision_cu_seqlens; kimi_k25 modeling"
+    ],
+    "source_quality": "充足但分散；本笔记多为摘要级数字，写前需逐篇对表格核实",
+    "figures": [
+     "压缩方法在流水线上的落点图"
+    ]
+   },
+   {
+    "title": "长视频的上下文工程：长上下文迁移、序列并行与 KV 账本",
+    "kind": "generic",
+    "priority": 2,
+    "points": [
+     "LongVA 长上下文迁移与 V-NIAH",
+     "LongVILA MM-SP：先按帧切给 ViT、再按 token 切给 LLM；节点内 All2All + 节点间 P2P；比 ring SP 快 2.1–5.7×",
+     "Qwen3-VL 分阶段扩到 256K、YaRN 到 1M 的视频 NIAH（100% / 99.5%）",
+     "1 小时视频的 KV 账：Qwen2.5-VL-7B 下 52.8 GB",
+     "长视频 RL 的 MR-SP 与视频 embedding 缓存"
+    ],
+    "derivations": [
+     "KV 字节/token = 2·L·n_kv·d_h·bytes",
+     "视频 KV 随时间的线性增长",
+     "MM-SP 负载均衡与通信量（需精读 §4.2）"
+    ],
+    "prerequisites": [
+     "llm 专栏并行总览、显存账本、serving cache",
+     "K3 第 7、8 篇（动态上下文并行、ViT 塞进气泡）"
+    ],
+    "key_sources": [
+     "LongVA arXiv 2406.16852",
+     "LongVILA arXiv 2408.10188 §4",
+     "Qwen3-VL arXiv 2511.21631 §3.1, §5.12.3",
+     "LongVILA-R1 arXiv 2507.07966",
+     "Kimi K2.5 arXiv 2602.02276 §4.5.1",
+     "HF config Qwen/Qwen2.5-VL-7B-Instruct"
+    ],
+    "source_quality": "中等：LongVILA 通信公式需精读原文",
+    "figures": [
+     "KV 随时间增长曲线",
+     "MM-SP 两阶段切分示意"
+    ]
+   },
+   {
+    "title": "流式视频理解：何时开口、记住什么、KV 怎么有界",
+    "kind": "generic",
+    "priority": 2,
+    "points": [
+     "离线与在线的三处差别：因果、累积、主动回答",
+     "VideoLLM-online 的 Streaming EOS 损失；MMDuet 的 duet 格式；Dispider 的感知/决策/回答解耦",
+     "LiveCC 用 ASR 词和帧按时间戳交错预训练",
+     "StreamingVLM：sink + 512 文本 + 16 秒视觉窗、连续 RoPE、训练模仿推理注意力",
+     "ReKV、InfiniPot-V、StreamingTOM 的 KV 管理；ViCoStream 的系统流水",
+     "OVO-Bench 三类问题、StreamingBench"
+    ],
+    "derivations": [
+     "Streaming EOS 目标（Eq. 5）",
+     "有界窗口的 KV 常数（约 4,608 token）",
+     "连续 RoPE 的位置平移"
+    ],
+    "prerequisites": [
+     "StreamingLLM attention sink（llm 专栏若无需补）",
+     "本专栏 P2"
+    ],
+    "key_sources": [
+     "VideoLLM-online arXiv 2406.11816 §3.1",
+     "StreamingVLM arXiv 2510.09608 §2",
+     "Dispider arXiv 2501.03218",
+     "LiveCC arXiv 2504.16030",
+     "ReKV arXiv 2503.00540; InfiniPot-V arXiv 2506.15745; StreamingTOM arXiv 2510.18269",
+     "ViCoStream arXiv 2606.19849",
+     "OVO-Bench arXiv 2501.05510; StreamingBench arXiv 2411.03628"
+    ],
+    "source_quality": "中等偏充足；StreamingVLM 代码未读",
+    "figures": [
+     "StreamingVLM KV 窗口与位置平移图"
+    ]
+   },
+   {
+    "title": "视频时序定位：时间戳怎么输出、怎么训、怎么评",
+    "kind": "generic",
+    "priority": 2,
+    "points": [
+     "输出形式：相对帧号 00–99（VTimeLLM）、秒数文本（TimeChat / Qwen）、专用头（TRACE）、分隔 token（TimeMarker）",
+     "指标：R@1 IoU=m、mIoU",
+     "RL 奖励：IoU、Time-R1 的 tIoU、T-GRPO、Wasserstein 奖励（TimeLens2）、正反向视频（ArrowGEV）、on-policy distillation（Video-OPD）",
+     "数据与评测质量：TimeLens 重标后排名剧变"
+    ],
+    "derivations": [
+     "IoU 与 tIoU 公式，以及 GT 覆盖全片时 IoU 高估的例子"
+    ],
+    "prerequisites": [
+     "本专栏 P2",
+     "GRPO 基础"
+    ],
+    "key_sources": [
+     "TimeChat arXiv 2312.02051",
+     "VTimeLLM arXiv 2311.18445 §3",
+     "TRACE arXiv 2410.05643",
+     "Time-R1（v1 名 TimeZero）arXiv 2503.13377 Eq. 3–4",
+     "TimeLens arXiv 2512.14698; TimeLens2 arXiv 2607.17423",
+     "Video-OPD arXiv 2602.02994; ArrowGEV arXiv 2601.06559"
+    ],
+    "source_quality": "充足（论文为主）",
+    "figures": [
+     "IoU vs tIoU 示意"
+    ]
+   },
+   {
+    "title": "视频 benchmark 在测什么：单帧偏置、文本先验与多选题虚高",
+    "kind": "generic",
+    "priority": 2,
+    "points": [
+     "主流 benchmark 一表：Video-MME、MLVU、LongVideoBench、MVBench、TempCompass、LVBench、Video-MMMU、TOMATO、VideoEval-Pro、HourVideo",
+     "Apollo 的 video / image / text 三档对照与相关性冗余",
+     "随机一帧在 Video-MME 上就能 >50%；开放式问答比多选题掉 >25%",
+     "读分数时核对四个设置：帧数、每帧 token、是否带字幕、judge"
+    ],
+    "derivations": [
+     "多选题随机猜加先验时的期望准确率"
+    ],
+    "prerequisites": [],
+    "key_sources": [
+     "Video-MME arXiv 2405.21075",
+     "MLVU arXiv 2406.04264",
+     "LongVideoBench arXiv 2407.15754",
+     "MVBench arXiv 2311.17005",
+     "TempCompass arXiv 2403.00476",
+     "LVBench arXiv 2406.08035",
+     "Apollo arXiv 2412.10360 §2",
+     "VideoEval-Pro arXiv 2505.14640",
+     "TOMATO arXiv 2410.23266"
+    ],
+    "source_quality": "充足",
+    "figures": [
+     "各 benchmark 时长分布与任务类型对照"
+    ]
+   },
+   {
+    "title": "视频请求的系统开销：解码、预处理、编码器与 EPD",
+    "kind": "hands-on",
+    "priority": 2,
+    "points": [
+     "端到端三段：传输/解码、视觉处理、prefill（CodecSight：最多 28% / 31% / 63%）",
+     "GOP 与采样间隔决定解码量：降 fps 不一定省解码（待实测）",
+     "torchcodec exact/approximate seek、NVDEC 适用条件；FlashCodec 多 NVDEC 协同",
+     "vLLM encoder cache、EPD 分离、长视频分块编码的 issue",
+     "训练侧只引用：K2.5 DEP、K3 把 ViT 塞进气泡"
+    ],
+    "derivations": [
+     "解码帧数 vs 采样间隔 Δ 与 GOP 长度 g（我的推导，需实测佐证）",
+     "EPD 流水线吞吐模型"
+    ],
+    "prerequisites": [
+     "llm serving cache、PD 分离 refs",
+     "DeepSeek-V4.1 第 8 篇的 EPD"
+    ],
+    "key_sources": [
+     "FlashCodec/UnifiedServe arXiv 2512.17574",
+     "CodecSight arXiv 2604.06036",
+     "pytorch/torchcodec examples/decoding/performance_tips.py, approximate_mode.py",
+     "vLLM blog 2025-12-15 EPD",
+     "vllm-project/vllm issue #22695",
+     "MiMo-V2.5 推理 arXiv 2607.13095"
+    ],
+    "source_quality": "中等：解码代价缺一手出处，建议本地用 torchcodec 实测",
+    "figures": [
+     "解码量 vs 采样间隔/GOP 曲线（实测）"
+    ]
+   },
+   {
+    "title": "视频推理与 RL：打乱帧对照、时间线索奖励与按需取帧",
+    "kind": "generic",
+    "priority": 3,
+    "points": [
+     "T-GRPO：有序帧与打乱帧两组回答，有序组正确率 ≥ 打乱组时给正确回答加 α=0.3",
+     "TimeThink 的步级时间过程奖励",
+     "工具式取帧：FrameThinker、VITAL、Deep Video Discovery、Gemini agentic 模式",
+     "长视频 RL 的系统问题（MR-SP）"
+    ],
+    "derivations": [
+     "T-GRPO 奖励 r_t=α[p≥p̃]，只加到正确回答上"
+    ],
+    "prerequisites": [
+     "GRPO",
+     "本专栏 P6"
+    ],
+    "key_sources": [
+     "Video-R1 arXiv 2503.21776 §3.2",
+     "VideoChat-R1 arXiv 2504.06958",
+     "TimeThink arXiv 2607.05089",
+     "FrameThinker arXiv 2509.24304; VITAL arXiv 2508.04416; DVD arXiv 2505.18079",
+     "LongVILA-R1 arXiv 2507.07966"
+    ],
+    "source_quality": "中等",
+    "figures": [
+     "T-GRPO 有序/打乱双组示意"
+    ]
+   },
+   {
+    "title": "Qwen-VL 系列的视频方案演化：2 fps 3D patch → 绝对时间 MRoPE → 文本时间戳",
+    "kind": "lineage",
+    "priority": 3,
+    "points": [
+     "Qwen2-VL → 2.5-VL → 3-VL 每一步改了什么、论文给的理由、代码落点",
+     "Omni 线：TMRoPE 40 ms → 80 ms → 160 ms + 文本时间戳",
+     "与 P2 的边界：P2 讲机制，本篇讲一条产品线的取舍；可并入 P2 的一节"
+    ],
+    "derivations": [
+     "各版本时间 ID 速率对照"
+    ],
+    "prerequisites": [
+     "本专栏 P2"
+    ],
+    "key_sources": [
+     "arXiv 2409.12191, 2502.13923, 2511.21631, 2503.20215, 2509.17765, 2604.15804",
+     "transformers qwen2_vl / qwen2_5_vl / qwen3_vl 代码"
+    ],
+    "source_quality": "充足",
+    "figures": [
+     "版本时间线 + 各版本时间编码示意"
+    ]
+   }
+  ],
+  "scope_judgments": [
+   "MRoPE 的 (t,h,w) 三分量基础若由图像/位置编码篇讲，视频篇只讲时间轴：时间 ID 速率、频率分配对长视频的影响、文本时间戳",
+   "TMRoPE 的音频侧（音频编码器帧率、音视频 2 秒交错）归 Omni 子领域；视频篇只用它说明「时间 ID 速率就是音频帧率」",
+   "Kimi K3 的 MoonViT-V2 和训练系统已在 K3 连载讲过，本专栏只引用；K2.5 的 4 帧块联合注意力可以作为通用机制的例子写进 P3",
+   "Qwen 系列演化（P10）按 post-style 属谱系/模型线，建议并入 P2 的一节，不单独成篇",
+   "视频 RL（P9）如果本专栏有多模态 RL 篇，只保留视频特有的奖励设计（T-GRPO、时间过程奖励、IoU 奖励）",
+   "系统开销篇（P8）的训练侧内容（DEP、动态 CP、气泡）留在 K3 连载，本专栏只讲推理侧的解码、预处理、EPD",
+   "benchmark 篇（P7）放在本专栏，各模型的分数表不追；重点讲怎么读分数和 benchmark 的偏置"
+  ],
+  "overlaps_existing": [
+   "llm 专栏 RoPE / 长度外推调研 refs（drafts/llm-arch/refs/positional-encoding.md）：波长 λ_i 推导、YaRN。P2 直接引用，Qwen3-VL 的 1M 外推也指向这里",
+   "llm 专栏 FlashAttention、roofline：ViT 用 cu_seqlens 做变长注意力，prefill 的 N² 项",
+   "llm 专栏并行总览、DP/ZeRO、显存账本：LongVILA MM-SP 和 KV 账本引用",
+   "llm 专栏 serving cache、PD 分离 refs：vLLM encoder cache、EPD 引用",
+   "Kimi K3 第 6 篇：MoonViT-V2 的时间池化（sd2_tpool）和时间嵌入只引用；本笔记补了 K2.5 代码里 4 帧块联合注意力和 HH:MM:SS.mmm 时间戳",
+   "Kimi K3 第 7、8 篇：动态上下文并行切大图/长视频、ViT 塞进流水线气泡、K2.5 DEP，系统篇只引用",
+   "DeepSeek-V4.1 第 8 篇的 EPD 分离部署，P8 引用；V4.1 论文里没找到视频输入描述",
+   "本专栏其他子领域（图像 tokenization、2D-RoPE/MRoPE 基础、Omni/音频、视觉编码器）：P1/P2 只讲时间维，MRoPE 三分量基础和 TMRoPE 的音频侧应引用 Omni 篇"
+  ],
+  "newest_2025_2026": [
+   "2025-07-01 GLM-4.1V/4.5V：3D conv 2× 时间下采样 + 每帧后插时间 index 字符串（arXiv 2507.01006）",
+   "2025-08-25 InternVL3.5：ViR 视觉分辨率路由（256→64）、DvD 视觉与语言分卡部署（arXiv 2508.18265）",
+   "2025-09-01 Keye-VL 1.5：按 patch 相似度 >95% 判快帧的 SlowFast 编码，总预算约 75K（arXiv 2509.01563）",
+   "2025-09-16 MiniCPM-V 4.5：3D-Resampler 把 6 帧压成 64 token（96×）（arXiv 2509.18154）",
+   "2025-09-22 Qwen3-Omni：TM-RoPE 80 ms/ID，t/h/w interleaved 24/20/20，去掉 2 秒固定切块（arXiv 2509.17765）",
+   "2025-10-10 StreamingVLM（ICLR 2026）：sink + 文本窗 + 16 秒视觉窗 + 连续 RoPE，H100 上 8 FPS（arXiv 2510.09608）",
+   "2025-10-16 EVS：剪掉时间上静止的 patch，TTFT 最多降 4×（arXiv 2510.14624）",
+   "2025-10-27 MRoPE-I / MHRoPE（ICLR 2026），Qwen3-VL 采用（arXiv 2510.23095）",
+   "2025-11-26 Qwen3-VL 技术报告：文本时间戳取代绝对时间 MRoPE、interleaved MRoPE、256K；视频 NIAH 30 分钟 100%，YaRN 外推到 1M 时 99.5%（arXiv 2511.21631）",
+   "2025-12-15 vLLM 编码器分离（EPD）博客（只测了图像负载）",
+   "2025-12-16 TimeLens（CVPR 2026）：VTG benchmark 重标后模型排名大变（arXiv 2512.14698）",
+   "2025-12-19 FlashCodec/UnifiedServe：视频解码常常主导 TTFT，多 NVDEC 协同解码（arXiv 2512.17574）",
+   "2026-02-02 Kimi K2.5：MoonViT-3D 4 帧一块 + 时间池化，长视频评测用 2048 帧（arXiv 2602.02276）",
+   "2026-04-07 CodecSight：用码流信号剪 patch、选择性刷新 KV（arXiv 2604.06036）",
+   "2026-04-17 Qwen3.5-Omni：TM-RoPE 160 ms/ID，再叠加文本时间戳（arXiv 2604.15804）",
+   "2026-04-27 Nemotron 3 Nano Omni：Conv3D + EVS，512 帧从 141k 降到 42k token（arXiv 2604.24954）",
+   "2026-06-18 ViCoStream：流式 134 FPS，TTFT <50 ms（arXiv 2606.19849）",
+   "2026-07-17 DAFS：用注意力选帧，再用 DP 分配帧数和每帧 token（arXiv 2607.15689）",
+   "2026-07-19 TimeLens2：多段区间 + Wasserstein 奖励（arXiv 2607.17423）",
+   "2026-09-09 综述《Why Is Video Still So Expensive?》（arXiv 2609.10355）",
+   "Gemini 3 media_resolution：每帧 70 token（high 280）；agentic 视频模式（文档称省 88% token，上线日期未核实）"
+  ],
+  "misconceptions": [
+   "Qwen2-VL 的 3D conv 并没有让 ViT 做时空注意力：只有 patch embedding 合并 2 帧，ViT 注意力按 temporal patch 分段（transformers get_vision_cu_seqlens 的 merge_temporal=False）；Kimi K2.5 才在 4 帧块内做联合注意力",
+   "fps=2 不等于 LLM 每秒看到 2 帧：τ=2 时 LLM 每秒只有 1 组 token，Kimi 4 帧池化后每 2 秒才 1 组",
+   "均匀抽 N 帧会让「播放速度」随视频长度变化，Apollo 的消融显示 fps 采样更好",
+   "绝对时间 MRoPE 不是终点：Qwen3-VL 和 Qwen3.5-Omni 因为位置 ID 稀疏、需要各种 fps 的训练数据，改用文本时间戳",
+   "MRoPE 频率分配会影响长视频：chunked 分配下时间轴最慢波长只有约 160 个 ID",
+   "帧越多分数不一定越高：随机一帧在 Video-MME 上就能 >50%，开放式问答比多选题掉 >25%",
+   "Video-MME 分数要先看是否带字幕和评测帧数才能比（Kimi K2.5 的 87.4 是带字幕）",
+   "剪 LLM 侧 token 不等于端到端加速：解码、传输、ViT 也可能是大头",
+   "同一模型的视频 token 数不唯一：qwen-vl-utils 和 HF processor 的预算逻辑不同",
+   "Video NIAH 100% 只说明能检索插入帧，不代表长视频理解已经解决",
+   "Charades-STA 等 grounding 标注有质量问题（TimeLens）",
+   "TimeZero 和 Time-R1 是同一篇 arXiv 2503.13377，不是两篇"
+  ],
+  "open_questions": [
+   "transformers main 里 Qwen2.5-VL get_rope_index 视频后文本的起始位置改成了 current_pos += max(h,w)/merge，v4.51 是 max+1，是不是 bug 未核实",
+   "Qwen3-VL flagship 的视频 benchmark 具体分数在报告图片表里，没有提取",
+   "StreamingVLM 的 base 模型和代码没读；有界 KV 的 264 MB 是按 Qwen2.5-VL-7B config 补算的",
+   "VideoLLM-online Eq.5 的符号要对着 PDF 核对",
+   "LongVILA MM-SP 的通信量公式要精读 §4.2",
+   "解码代价（GOP vs 采样间隔）缺一手出处，需要实测；「156 s→23 s」这个说法来源不明",
+   "Gemini agentic 视频模式的机制和上线日期",
+   "InternVL3.5 视频路径是否用 ViR、是否沿用 V2PE",
+   "GLM-4.5V 的采样 fps 和上限",
+   "Qwen3.5（非 Omni）的视频方案",
+   "DeepSeek-V4.1 是否支持视频"
+  ]
+ },
+ {
+  "key": "audio-speech",
+  "file": "/home/ljb/JavaZeroo.github.io/drafts/mm/survey/audio-speech.md",
+  "one_line": "声音怎么变成 LLM 的输入（log-mel → 编码器 → 下采样到 25/12.5/6.25 Hz 的连续特征），LLM 又怎么把语音说出来：输出语义 token 或多码本 RVQ 声学 token，用 delay、depth/MTP 或 patch 组织多码本，最后经 flow matching 或因果 codec decoder 还原波形。每一步都有一本「帧率 × 码本 × bit」的账。",
+  "candidate_posts": [
+   {
+    "title": "一秒音频变成几个 token：log-mel、下采样与上下文预算",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "log-mel 的来历：16 kHz、25 ms 窗、10 ms hop，每秒 100 帧；80 或 128 个 mel bin",
+     "Whisper 的 conv stem（stride 2）把帧率降到 50 Hz，30 s 对应 1500 个 position；pooling 再降到 25 Hz，MLP adapter 降到 12.5 Hz，AuT 用 Conv2D 降 8 倍或 16 倍",
+     "token 数公式与上下文预算：Voxtral 32K 放约 40 分钟，Qwen3.5-Omni 256K 放 10 小时以上，VibeVoice 64K 放 90 分钟",
+     "与文本 3–4 token/s 对比；Voxtral 在 50/25/12.5/6.25 Hz 上的消融说明 12.5 Hz 是平衡点",
+     "代码里才看得到的细节：AuT 按 1 s 一个 chunk 过卷积，每 chunk 出 13 个 token；attention 窗口 n_window_infer=800 帧"
+    ],
+    "derivations": [
+     "f_LLM = 100 / (s_conv·s_pool·s_adapter)",
+     "T_max = L_ctx / f_LLM，含 Voxtral 与 Qwen3.5-Omni 的复算",
+     "Whisper：30 s → 3000 → 1500 → 750"
+    ],
+    "prerequisites": [
+     "Transformer 上下文与 KV cache（引 llm 专栏的显存账本和 serving cache）"
+    ],
+    "key_sources": [
+     "Whisper arXiv 2212.04356 §2.2 + HF whisper-large-v3 config",
+     "Qwen2-Audio 2407.10759",
+     "Qwen3-Omni 2509.17765 §2.2 + HF config + modeling_qwen3_omni_moe.py",
+     "Qwen3.5-Omni 2604.15804 §2.2",
+     "Voxtral 2507.13264 §2.2/§5.2",
+     "VibeVoice 2508.19205",
+     "Moshi 2410.00037 §3.4.1（文本 3–4 token/s）"
+    ],
+    "source_quality": "充足：论文、config、代码都已逐条核对",
+    "figures": null
+   },
+   {
+    "title": "语义 token 和声学 token 是两种东西：从 HuBERT k-means 到有监督 FSQ",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "先排除混淆：语义 token 不是文本 token，也不是音素",
+     "HuBERT 迭代聚类：第一轮 MFCC 聚 100 类，第二轮用第 6 层特征聚 500 类",
+     "AudioLM 表 I：语义 token 250 bps 时 ABX 6.7、ViSQOL 1.1；声学 token 6 kbps 时 ABX 17.8、ViSQOL 3.9",
+     "有监督语义 token：CosyVoice 在 ASR 编码器里插 VQ（4096），CosyVoice 2 改成 FSQ（6561，利用率从 23% 到 100%），CosyVoice 3 改用 MinMo 做多任务；GLM-4-Voice 是 12.5 Hz、175 bps",
+     "语义 token 不带音色，所以 TTS 要靠 prompt 或 speaker embedding 补回来"
+    ],
+    "derivations": [
+     "k-means 目标",
+     "FSQ：|C| = ∏L_i，index 按 (2K+1) 进制展开；CosyVoice 2 取 D=8、L=3，得 3^8 = 6561",
+     "语义 token 码率 = f·log2 K（AudioLM：25 Hz × 10 bit = 250 bps）"
+    ],
+    "prerequisites": [
+     "上一篇的帧率账本",
+     "VQ-VAE 基础"
+    ],
+    "key_sources": [
+     "HuBERT 2106.07447",
+     "AudioLM 2209.03143 表 I",
+     "CosyVoice 2407.05407",
+     "CosyVoice 2 2412.10117 §2.2 表 4",
+     "CosyVoice 3 2505.17589",
+     "GLM-4-Voice 2412.02612 表 1",
+     "FSQ 2309.15505",
+     "S3Tokenizer 仓库 model_v2.py"
+    ],
+    "source_quality": "充足",
+    "figures": null
+   },
+   {
+    "title": "为什么 codec 要多个码本：RVQ 的码率账本",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "SoundStream 的推导：6 kbps、75 Hz 下每帧 80 bit，单个 VQ 需要 2^80 个码字，存不下；拆成 8 层 RVQ，每层 1024 个码字",
+     "RVQ 前向；码本训练手段：EMA、k-means 初始化、dead code 重置、commitment loss、factorized + L2 归一化",
+     "quantizer dropout 让同一个 codec 支持可变码率",
+     "帧率由 stride 乘积决定：Mimi 24000/1920 = 12.5 Hz，EnCodec 75 Hz，DAC 86 Hz",
+     "codec 横向对照（EnCodec/DAC/Mimi/SNAC/XCodec2/WavTokenizer/BiCodec/MOSS），以及单码本路线能走多远"
+    ],
+    "derivations": [
+     "R = f_r·Σ log2 N_q，逐个 codec 算码率",
+     "f_r = f_s / ∏ stride",
+     "GLM-4-Voice 表 1 折算每帧 bit 数 12/12/14/16：帧率越低，码本越大"
+    ],
+    "prerequisites": [
+     "语义 token 与声学 token 那一篇",
+     "VQ-VAE"
+    ],
+    "key_sources": [
+     "SoundStream 2107.03312 §III-C",
+     "EnCodec 2210.13438",
+     "DAC 2306.06546 表 1",
+     "Moshi/Mimi 2410.00037 §3.3",
+     "SNAC 2410.14411",
+     "Llasa/XCodec2 2502.04128 表 1",
+     "Spark-TTS 2503.01710 表 1",
+     "Qwen3-TTS 2601.15621 表 4"
+    ],
+    "source_quality": "充足，有三张现成的 codec 对照表可引",
+    "figures": null
+   },
+   {
+    "title": "多码本怎么让 LLM 生成：flatten、delay、depth transformer 与 MTP 模块",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "用 MusicGen 的 pattern 记号统一 flatten、parallel、delay、coarse-first 四种模式；MusicGen 表 4 的步数与 FAD 对照",
+     "VALL-E：第 1 层码本 AR，后 7 层 NAR",
+     "RQ-Transformer：大 Temporal 模型每帧跑一次，小 Depth 模型沿码本维跑 K 次（Moshi 式 1–3）；acoustic delay 与互信息的关系",
+     "Qwen3-Omni 的「MTP 模块」其实是 depth transformer（5 层，补 15 个残差码本），和 DeepSeek-V3 的 MTP 不是一回事",
+     "MiMo-Audio：patch encoder 把 4 帧压成一个 patch（6.25 Hz），patch decoder 按 delay 0–7 还原；MOSS-TTS 在同一个 tokenizer 下比较 delay pattern 和 local transformer"
+    ],
+    "derivations": [
+     "三种分解的概率式与自回归步数（T·K、T、T+K−1）",
+     "P_s = {(s−k+1, k)}",
+     "每秒音频 FLOPs ≈ 2P_big·f_r + 2P_small·f_r·K",
+     "MiMo patch decoder 上下文长度 = G + max D = 4 + 7 = 11"
+    ],
+    "prerequisites": [
+     "RVQ 码率账本那一篇",
+     "自回归 LM；投机解码与 MTP（引 llm 专栏）"
+    ],
+    "key_sources": [
+     "MusicGen 2306.05284 §2.2 表 4",
+     "VALL-E 2301.02111",
+     "Moshi 2410.00037 §3.4",
+     "Qwen3-Omni 2509.17765 + HF config code_predictor_config",
+     "MiMo-Audio 2512.23808 表 2 + HF config delay_pattern",
+     "MOSS-TTS 2603.18090 §4",
+     "StepAudio 3 Gen 2609.12945（仅读摘要）"
+    ],
+    "source_quality": "充足，是本子领域的核心篇",
+    "figures": null
+   },
+   {
+    "title": "音频编码器从哪来：Whisper、AuT 与自监督编码器的取舍",
+    "kind": "generic",
+    "priority": 2,
+    "points": [
+     "编码器的几种来源：弱监督 ASR（Whisper）、从零训练的大规模 AED（AuT，20M/40M 小时）、自监督（HuBERT/WavLM）、声音侧（BEATs/CLAP）",
+     "XY-Tokenizer 表 1：从 Whisper 特征重建优于 HuBERT 和 WavLM；为什么 LALM 多选有监督 ASR 编码器",
+     "30 s 感受野的约束：chunk 后独立编码；Voxtral 发现去掉 padding 会变差",
+     "AuT 的动态窗口 1–8 s 兼顾流式 prefill 与离线长音频",
+     "SALMONN 双编码器加 window Q-Former；AF-Whisper 把语音、声音、音乐统一到一个编码器"
+    ],
+    "derivations": [
+     "window Q-Former 的 token 数 = ⌈T/L⌉·N（SALMONN：30 s 出 88 个）",
+     "HuBERT 掩码预测损失（需回原文核对）"
+    ],
+    "prerequisites": [
+     "帧率账本那一篇",
+     "encoder-decoder Transformer"
+    ],
+    "key_sources": [
+     "Whisper 2212.04356",
+     "Qwen3-Omni 2509.17765",
+     "Qwen3-ASR 2601.21337",
+     "Qwen3.5-Omni 2604.15804",
+     "SALMONN 2310.13289",
+     "AF3 2507.08128",
+     "Voxtral 2507.13264 §5.1",
+     "XY-Tokenizer 2506.23325 表 1",
+     "WavLM 2110.13900",
+     "BEATs 2212.09058"
+    ],
+    "source_quality": "较充足；AuT 的 decoder 规模和训练细节论文没给",
+    "figures": null
+   },
+   {
+    "title": "把语义塞进第一层码本：SpeechTokenizer、Mimi 的 split RVQ 与端到端大 tokenizer",
+    "kind": "lineage",
+    "priority": 2,
+    "points": [
+     "SpeechTokenizer 的语义蒸馏（HuBERT 第 9 层，D-axis cosine 损失）",
+     "Mimi 发现蒸馏和重建冲突，改成 split RVQ：语义走一个普通 VQ，声学走 7 层 RVQ，两路相加",
+     "X-Codec 在量化前拼接语义特征，量化后加语义重建损失；XY-Tokenizer 用双塔减少共享参数",
+     "Qwen-TTS-Tokenizer-12Hz：WavLM 教师 + 15 层 RVQ，表 4 的指标对照",
+     "2026 年的分化：MOSS-Audio-Tokenizer 不用教师、靠 1.6B 规模；连续 latent 路线（VibeVoice、Ming-UniAudio、VoxCPM2、Qwen-Audio-VAE）"
+    ],
+    "derivations": [
+     "WavLM 50 Hz 经平均池化（stride 4、kernel 8）降到 12.5 Hz 作为蒸馏目标",
+     "蒸馏损失；split RVQ 的输出求和"
+    ],
+    "prerequisites": [
+     "语义 token 那一篇",
+     "RVQ 码率账本那一篇"
+    ],
+    "key_sources": [
+     "SpeechTokenizer 2308.16692",
+     "Moshi 2410.00037 §3.3.2",
+     "X-Codec 2408.17175",
+     "XY-Tokenizer 2506.23325",
+     "Qwen3-TTS 2601.15621 §2.2",
+     "MOSS-Audio-Tokenizer 2602.10934",
+     "VibeVoice 2508.19205",
+     "Ming-UniAudio 2511.05516"
+    ],
+    "source_quality": "较充足；2026 年连续 VAE 那几篇只读了摘要",
+    "figures": null
+   },
+   {
+    "title": "token 变回声音：flow matching 声码链与因果 codec decoder 的延迟账",
+    "kind": "generic",
+    "priority": 2,
+    "points": [
+     "两条 detokenize 路线：token → flow matching → mel → vocoder；token → codec decoder 直接出波形",
+     "CosyVoice 2 的 chunk-aware causal CFM：look-ahead 卷积、训练时 mask 掉末尾 70–100% 帧、cosine schedule",
+     "Kimi-Audio 每 chunk 后看 4 个 token；Qwen2.5-Omni 的 sliding-window DiT 感受野为 4 个 block",
+     "Qwen3-Omni 换成约 200M 的因果 ConvNet；首包延迟 234 ms 的分解与 RTF 公式",
+     "F5-TTS、E2 TTS 这类整句非自回归 TTS 为什么不适合流式对话"
+    ],
+    "derivations": [
+     "OT-CFM 目标（只写骨架，完整推导链接到生成子领域）",
+     "首包延迟 = 预处理 + Thinker TTFT + Talker TTFT + MTP + decoder = 72+88+57+14+3 ms",
+     "RTF = 单步生成耗时 / 80 ms"
+    ],
+    "prerequisites": [
+     "多码本生成那一篇",
+     "flow matching（链接到生成子领域）"
+    ],
+    "key_sources": [
+     "CosyVoice 2 2412.10117 §2.4",
+     "Kimi-Audio 2504.18425",
+     "Qwen2.5-Omni 2503.20215 §2.4",
+     "Qwen3-Omni 2509.17765 表 1/2",
+     "Qwen3-TTS 2601.15621 延迟表",
+     "F5-TTS 2410.06885",
+     "HiFi-GAN 2010.05646",
+     "BigVGAN 2206.04658"
+    ],
+    "source_quality": "较充足",
+    "figures": null
+   },
+   {
+    "title": "文本 token 和语音 token 怎么排：交织、并行头、延迟流与 ARIA",
+    "kind": "generic",
+    "priority": 2,
+    "points": [
+     "为什么输出要同时带文本：文本先行能借上 LLM 的知识（Moshi 的 Inner Monologue）",
+     "固定比例交织：CosyVoice 2 是 5:15，Step-Audio 是 2:3，GLM-4-Voice 用 streaming thoughts",
+     "并行头加延迟：Kimi-Audio 在音频 token 前放 6 个 blank",
+     "DSM：文本延迟就是 ASR，音频延迟就是 TTS；Voxtral Realtime 在此基础上做到 480 ms 延迟",
+     "Qwen3.5-Omni 的 ARIA：约束任意前缀的语音/文本 token 比；Fun-Audio-Chat 的 5 Hz / 25 Hz 双分辨率"
+    ],
+    "derivations": [
+     "交织比例与语速：25 Hz 下 5:15 等于每 5 个文本 token 配 0.6 s 语音",
+     "ARIA 的前缀约束：#s/#t ≤ 全句比例"
+    ],
+    "prerequisites": [
+     "多码本生成那一篇"
+    ],
+    "key_sources": [
+     "CosyVoice 2 2412.10117 §2.3",
+     "Step-Audio 2502.11946",
+     "GLM-4-Voice 2412.02612",
+     "Kimi-Audio 2504.18425",
+     "Moshi 2410.00037",
+     "DSM 2509.08753",
+     "Voxtral Realtime 2602.11298",
+     "Qwen3.5-Omni 2604.15804 §2.4",
+     "Fun-Audio-Chat 2512.20156"
+    ],
+    "source_quality": "较充足；和 omni 子领域的全双工部分重叠，需要协调",
+    "figures": null
+   },
+   {
+    "title": "音频 LLM 谱系 2023–2026：每家在输入表示、输出表示与帧率上怎么选",
+    "kind": "lineage",
+    "priority": 2,
+    "points": [
+     "Qwen-Audio → Qwen2-Audio → Qwen2.5-Omni → Qwen3-Omni → Qwen3.5-Omni：进 LLM 的帧率从 25 降到 12.5 再到 6.25 Hz",
+     "Kimi-Audio、Step-Audio 系列（1/2/R1/2.5/3）、MiMo-Audio、Fun-Audio-Chat、LongCat、Voxtral、AF 系各自的选择",
+     "训练数据从 13M、20M、40M 到 100M 小时",
+     "几条趋势：从零训编码器、低帧率、多码本加 depth 模块、音频推理与 RL（Step-Audio-R1 的 MGRD）"
+    ],
+    "derivations": [
+     "复算各家的帧率与上下文预算（引第一篇）"
+    ],
+    "prerequisites": [
+     "前面各篇"
+    ],
+    "key_sources": [
+     "survey §4 两张对照表涉及的全部论文",
+     "Step-Audio-R1 2511.15848",
+     "StepAudio 2.5 2605.23463"
+    ],
+    "source_quality": "充足；2026 年有几份报告只读了摘要，要补读",
+    "figures": null
+   },
+   {
+    "title": "动手：把一段语音过 Mimi、XCodec2、S3Tokenizer，量码率、听重建、看码本利用率",
+    "kind": "hands-on",
+    "priority": 3,
+    "points": [
+     "用三种 tokenizer 编码同一段音频，数 token 数并算码率",
+     "统计码本直方图，看 VQ 和 FSQ 的利用率差多少",
+     "逐层去掉 RVQ 码本听重建效果，直观感受 quantizer dropout",
+     "对照 Whisper encoder 输出多少个 token"
+    ],
+    "derivations": [
+     "复用 RVQ 码率公式"
+    ],
+    "prerequisites": [
+     "语义 token 那一篇",
+     "RVQ 码率账本那一篇"
+    ],
+    "key_sources": [
+     "kyutai-labs/moshi",
+     "XCodec2（Llasa 2502.04128）",
+     "xingchensong/S3Tokenizer",
+     "openai/whisper"
+    ],
+    "source_quality": "代码齐全，还没在 GPU 上实测",
+    "figures": null
+   }
+  ],
+  "scope_judgments": [
+   "TMRoPE、AF-Next 的 RoTE 等「按绝对时间对齐的位置编码」应进 omni 子领域（它们主要解决音视频同步），本块只记录每个时间 ID 对应多少毫秒（40/80/160 ms）",
+   "Thinker-Talker 编排、全双工（Moshi 双流、StepAudio 3 Realtime）、EPD/PD 分离部署放 omni 或 serving 子领域。本块的交织篇只讲 token 怎么排，不讲对话状态机和打断",
+   "flow matching、DiT 的完整推导放生成子领域（图像生成也要用），本块的 detokenizer 篇只给 OT-CFM 骨架和流式改造（chunk、look-ahead）",
+   "音乐生成（MusicGen、Music Flamingo、Qwen-Music、StepAudio 3 Music）不单独开篇：MusicGen 只作为码本交织模式的出处，音乐理解在谱系篇里带一句",
+   "ASR 的工程细节（热词、方言、说话人分离）不进本专栏：Qwen3-ASR、Qwen-Audio-3.0-ASR、VibeVoice-ASR 只作为编码器和长音频的例子",
+   "音频推理与 RL（Step-Audio-R1 的 MGRD、StepAudio 2.5 的 RLHF）只在谱系篇的趋势段出现。如果专栏有「多模态后训练」子领域，应放在那里",
+   "开源 TTS 产品（Fish Audio S2、IndexTTS、Sesame CSM、Orpheus）只作为对照表里的数据点，不写模型特有改动"
+  ],
+  "overlaps_existing": [
+   "llm 专栏的投机解码 / MTP 调研（drafts/llm-perf/refs/partial-speculative-decoding.md）：多码本生成那篇要引用，并说明 Qwen3-Omni 的「MTP 模块」与 DeepSeek-V3 的 MTP 不是一回事",
+   "llm 专栏的显存账本（/2026/…/llm-memory-ledger/）与 serving cache（llm-serving-cache，pubDate 2026-09-05）：帧率账本那篇算上下文和 KV cache 时只引用",
+   "llm 专栏的 RoPE 调研（drafts/llm-arch/refs/positional-encoding.md）：TMRoPE（每 40/80/160 ms 一个时间 ID）和 RoTE 只一句话带过，链接到 RoPE 与 omni 子领域",
+   "K3 第 6 篇的 MoonViT-V2 和 DeepSeek-V4.1 第 7 篇的 DeepSeek-ViT：只在讲「编码器从零训练 vs 借现成编码器」时类比，不重写",
+   "DeepSeek-V4.1 第 8 篇的 EPD 分离部署：音频编码器的 prefill 与首包延迟只引用，不展开部署",
+   "站内目前没有任何音频 / 语音内容（grep 过 posts 和各系列 drafts），本子领域是全新内容"
+  ],
+  "newest_2025_2026": [
+   "2025-07 Voxtral（2507.13264）：Whisper-large-v3 编码器加 MLP 4× 降到 12.5 Hz；50/25/12.5/6.25 Hz 消融显示 12.5 Hz 最平衡",
+   "2025-08 VibeVoice（2508.19205）：7.5 Hz 连续 tokenizer 加 next-token diffusion，64K 上下文生成 90 分钟语音",
+   "2025-09 Qwen3-Omni（2509.17765）：AuT 从零训练（20M 小时）、12.5 Hz；输出 16 码本，MTP 模块补残差码本；因果 ConvNet Code2Wav；首包 234 ms",
+   "2025-09 DSM（2509.08753）：用延迟流统一流式 ASR 与 TTS；2026-02 Voxtral Realtime（2602.11298）在其上 480 ms 延迟追平 Whisper",
+   "2025-10 LongCat-Audio-Codec（2510.15227）16.67 Hz、0.43–0.87 kbps；LongCat-Flash-Omni（2511.00279）直接输出 4 码本",
+   "2025-10 FlexiCodec（2510.00981，ICLR 2026）：动态帧率 3–12.5 Hz；TaDiCodec（2508.16790）：6.25 Hz、87.5 bps",
+   "2025-11 Step-Audio-R1（2511.15848）：用 MGRD 让音频推理链落到声学证据上；Ming-UniAudio（2511.05516）：连续统一 tokenizer",
+   "2025-12 MiMo-Audio（2512.23808）：1.2B tokenizer、100M+ 小时预训练、patch 后 6.25 Hz、出现 few-shot 能力；Fun-Audio-Chat（2512.20156）：5 Hz / 25 Hz 双分辨率",
+   "2026-01 Qwen3-TTS（2601.15621）：12.5 Hz 16×2048 tokenizer，首包 97 ms；Qwen3-ASR（2601.21337）：AuT 300M/180M、40M 小时；VibeVoice-ASR（2601.18184）：单遍处理 60 分钟",
+   "2026-02 MOSS-Audio-Tokenizer（2602.10934）：1.6B 纯因果 Transformer、3M 小时、不用教师；2026-03 MOSS-TTS（2603.18090）在同一 tokenizer 下比较 delay pattern 与 local transformer",
+   "2026-04 Qwen3.5-Omni（2604.15804）：AuT 6.25 Hz、40M 小时，ARIA 自适应交织，256K 上下文放 10 小时以上音频；Audio Flamingo Next（2604.10905）：RoTE、30 分钟音频",
+   "2026-06/07 连续 VAE 路线集中出现：VoxCPM2（2606.06928）、Qwen-Audio-VAE（2607.11738）、Qwen-Audio-3.0-Gen-Preview（2607.27011，25 Hz latent 加 DiT）",
+   "2026-09 StepAudio 3 Gen（2609.12945）：12.5 Hz 16×2048 RVQ，骨干 AR 出第 1 层，轻量因果 Transformer 补 15 层；StepAudio 3 Realtime（2609.14005）：边说边想；Qwen-Audio-3.0-ASR（2609.07549）"
+  ],
+  "misconceptions": [
+   "「音频 LLM 的输入是离散 token」：理解侧多数模型输入的是连续编码器特征（Qwen2-Audio、Qwen3-Omni、Voxtral、AF3、Step-Audio 2），离散只出现在输出侧；Kimi-Audio 输入是离散加连续相加，MiMo-Audio 输入输出都用离散 RVQ",
+   "「语义 token 没有声学信息，codec token 没有语义」：这是程度问题。AudioLM 表 I 给出两端的极值，SpeechTokenizer、Mimi、X-Codec、XY-Tokenizer 都在两者之间折中；有监督语义 token 丢了音色，要靠 prompt 或 speaker embedding 补",
+   "「码率越高越适合 LLM」：LLM 关心的是每秒 token 数和可预测性。同样 50 token/s，单层 DAC 的 WER 是 74.55，XCodec2 是 2.47（Llasa 表 1）",
+   "「多码本意味着每帧跑 K 次大模型」：depth transformer 或 MTP 模块里，大模型每帧只跑一次；delay pattern 每步出 K 个 token，总步数 T+K−1；只有 flatten 需要 T·K 步",
+   "「delay pattern 是精确分解」：同一步内的码本仍被当作条件独立。MusicGen 表 4 中 flatten（6000 步，FAD 0.86）优于 delay（1500 步，FAD 0.96）",
+   "「Qwen3-Omni 的 MTP 就是 DeepSeek-V3 的 MTP」：前者预测同一帧的残差码本（depth 方向，等价于 RQ-Transformer 的 Depth Transformer），后者预测未来的 token",
+   "「Whisper 编码器能吃任意长度音频」：感受野固定为 30 s（1500 个 position）。长音频要切 chunk；Voxtral 发现去掉 30 s padding 会变差",
+   "「12.5 Hz 是采样率」：它是 token 帧率，等于采样率除以总 stride（24000/1920）",
+   "「HuBERT units 就是音素」：k-means 簇只与音素相关；ABX 衡量的是音素可分性，不是音素识别率",
+   "「码率低就等于序列短」：进 LLM 的 position 数由帧率和码本组织共同决定。MiMo 每秒 200 个 token，patch 后只有 6.25 个 position；Moshi 每秒 100 个 token，Temporal Transformer 只跑 12.5 步",
+   "「帧率越低越好」：Voxtral 在 6.25 Hz 时 ASR 掉点；Qwen3.5-Omni 能用 6.25 Hz，前提是 40M 小时从零训练的 AuT"
+  ],
+  "open_questions": [
+   "生成侧该用离散多码本 RVQ 还是连续 VAE latent 加扩散头：2026-09 仍两派并存（StepAudio 3 Gen 对 VibeVoice、VoxCPM2、Qwen-Audio-3.0-Gen）",
+   "理解侧进 LLM 的最优帧率：Voxtral 说 12.5 Hz，Qwen3.5-Omni 用 6.25 Hz，FlexiCodec 用动态 3–12.5 Hz；数据量和编码器训练方式如何改变这个最优点",
+   "tokenizer 还需不需要 SSL 教师做语义蒸馏：MOSS-Audio-Tokenizer 和 MiMo-Audio-Tokenizer 主张靠规模端到端学到语义",
+   "depth 模块与 delay pattern 在大规模下谁更好：MOSS-TTS 的两版对比是少有的同条件实验，结论偏「delay 更简单，local transformer 学得更快」，仍需更多证据",
+   "Qwen2.5-Omni 的 qwen-tts-tokenizer 帧率、CosyVoice 1 的 token rate、Qwen3-Omni Code2Wav 的输出采样率：论文都没写清，需查代码确认"
+  ]
+ },
+ {
+  "key": "omni",
+  "file": "/home/ljb/JavaZeroo.github.io/drafts/mm/survey/omni.md",
+  "one_line": "端到端语音对话模型的生成侧与交互侧：用户说完到听到第一声的延迟由哪几段组成，文本和语音由谁生成、怎么排在同一条时间线上，全双工的轮次判断放在哪一层，以及 Thinker→Talker→Code2Wav 三级流水线怎么服务。",
+  "candidate_posts": [
+   {
+    "title": "首包延迟由六段串行时间组成：用 Qwen3-Omni、MinMo、Freeze-Omni 的表逐项对账",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "级联 Voice Mode 2.8 s / 5.4 s 的来源，对照 GPT-4o 的 232 / 320 ms（测量口径未公开）",
+     "总式 T = 端点检测 + 尾包编码 + Thinker 尾包 prefill 与前 k 个文本 token + Talker 前 w 个语音单位 + 首块波形 + 网络",
+     "chunked prefill 让 prefill 只剩尾包这一项",
+     "Qwen3-Omni 234 = 72+88+57+14+3、547 = 160+160+210+14+3 逐项复现（Table 2），并发 4/6 时为 728/1172",
+     "MinMo 250+150+70+130=600；Freeze-Omni 统计延迟 745 ms，实际约 1.2 s；LLaMA-Omni 2-7B 231+166+186=583",
+     "k、w 对照：GLM-4-Voice 13/10，MinMo 5/15，LLaMA-Omni 2 3/10，Qwen3-Omni 1/1",
+     "端点检测往往是最大的一段（LongCat 600–700 ms），以及投机式 prefill→decode 切换",
+     "生成 RTF 式子复现 Qwen3-Omni 的 0.47/0.56；Qwen3.5-Omni 的 RTF ≈ Talker TPOP / 80 ms（推算）"
+    ],
+    "derivations": [
+     "首包延迟分段总式，k 与 w 两个变量",
+     "MinMo Latency = 5 d_llm + 15 d_lm + 15 d_syn",
+     "GLM-4-Voice 的四段式（首包前解码 13+10=23 步）",
+     "RTF = (t_Thinker + t_Talker + t_MTP + t_codec) / 80 ms，代入 Table 2 复现"
+    ],
+    "prerequisites": [
+     "TTFT/TPOT 与 chunked prefill（大模型笔记 serving cache、PD 分离笔记）"
+    ],
+    "key_sources": [
+     "Qwen3-Omni Technical Report, arXiv 2509.17765 (Table 1, Table 2, §2.5)",
+     "MinMo, arXiv 2501.06282 (§3.2 式(1), §4.5 Table 21)",
+     "Freeze-Omni, arXiv 2411.00774 (§3.5 Table 4)",
+     "LLaMA-Omni 2, arXiv 2505.02625 (附录 B Table 6)",
+     "GLM-4-Voice, arXiv 2412.02612 (§3.3)",
+     "LongCat-Flash-Omni, arXiv 2511.00279 (§6.2)",
+     "Qwen3.5-Omni, arXiv 2604.15804 (Table 2)",
+     "GPT-4o System Card, arXiv 2410.21276"
+    ],
+    "source_quality": "高：四篇论文都有分段表，Qwen3-Omni 的表可以逐行复现；闭源模型只有总数",
+    "figures": [
+     "首包延迟瀑布图：多个模型的分段，前面单列端点检测",
+     "每 80 ms 帧的 RTF 预算条（1/4/6 并发）"
+    ]
+   },
+   {
+    "title": "Thinker–Talker：文本与语音分给两个解码器，中间传的是 hidden state 还是 token",
+    "kind": "lineage",
+    "priority": 1,
+    "points": [
+     "分开的理由：避免语音训练干扰文本能力",
+     "Qwen2.5-Omni：高层表示 + 采样文本 token 的 embedding 双轨输入，以及为什么光有 hidden 不够",
+     "Qwen3-Omni：文本只走 token embedding（论文称两者 information-equivalent），多模态位置走 Thinker 第 24 层 hidden（config accept_hidden_layer=24，共 48 层）",
+     "Talker 每步输入 = 上一帧 16 个码本的 embedding 之和 + 1 个文本 embedding，文本用完后补 tts_pad（transformers 源码）",
+     "解耦后可插 RAG、function call、安全过滤，Thinker 与 Talker 可用不同 system prompt",
+     "Qwen3.5-Omni：ARIA 单流交错 + Talker 专用 system prompt（可做声音克隆）",
+     "对照「LLM + 小语音 LM」：MinMo（最终层 hidden + 文本）、Freeze-Omni（hidden 进 prefix KV）、MiniCPM-o 4.5（hidden 与文本 embedding 相加）"
+    ],
+    "derivations": [
+     "Talker 输入构造式（从源码整理）",
+     "Thinker 与 Talker 异步 chunked prefill 的时序"
+    ],
+    "prerequisites": [
+     "MoE（llm-arch/refs/moe-generic）",
+     "M-RoPE 基础（位置编码篇）"
+    ],
+    "key_sources": [
+     "Qwen2.5-Omni, arXiv 2503.20215 (§2.3, §2.4)",
+     "Qwen3-Omni, arXiv 2509.17765 (§2.1, §2.4) + HF Qwen/Qwen3-Omni-30B-A3B-Instruct config.json + transformers models/qwen3_omni_moe/modeling_qwen3_omni_moe.py",
+     "Qwen3.5-Omni, arXiv 2604.15804 (§2.4)",
+     "MinMo, arXiv 2501.06282",
+     "Freeze-Omni, arXiv 2411.00774",
+     "MiniCPM-o 4.5, arXiv 2604.27393 (§2)"
+    ],
+    "source_quality": "高：论文 + HF config + transformers 源码齐全；Qwen3.5-Omni 只有论文，没有权重",
+    "figures": [
+     "Thinker → Talker 数据流图（第 0 层 embedding 与第 24 层 hidden、Σ16 码本 + 1 文本、MTP 15 步、Code2Wav 单帧）"
+    ]
+   },
+   {
+    "title": "文本和语音怎么排在一条时间线上：固定比例、逐帧叠加与 ARIA 的速率账",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "文本约 3–4 token/s，语音 12.5–50 帧/s，码本 1–16 个",
+     "码率式与上下文账：Qwen 系列输入侧 25→12.5→6.25 Hz，10 小时音频 = 225k token，在 256k 以内",
+     "文本领先条件 N·f/M ≥ r：GLM-4-Voice 13:26 → 6.25，MinMo 5:15 → 8.3，LLaMA-Omni 2 3:10 → 7.5，Qwen3-Omni 逐帧 → 12.5 token/s",
+     "LLaMA-Omni 2 的 R/W 消融：R=3、W=10 时 ASR-WER 最低，UTMOS 主要由 W 决定",
+     "Moshi 时间对齐文本流，PAD 约占 65%",
+     "Kimi-Audio 并行 head + blank 补齐；Fun-Audio-Chat 输入侧分组到 5 Hz，输出头还原 25 Hz",
+     "ARIA 的前缀约束 n_s/n_t ≤ N_s/N_t，以及它针对编码效率低的语言"
+    ],
+    "derivations": [
+     "码率 = f·Σlog2 V_q（Mimi 1.1 kbps；GLM-4-Voice 175 bps 对应 14 bit 码本，推算）",
+     "上下文账",
+     "文本领先条件 N f / M ≥ r",
+     "ARIA 前缀不等式"
+    ],
+    "prerequisites": [
+     "speech tokenizer 的帧率与码本（tokenizer 子领域文章）"
+    ],
+    "key_sources": [
+     "GLM-4-Voice, arXiv 2412.02612",
+     "MinMo, arXiv 2501.06282",
+     "LLaMA-Omni 2, arXiv 2505.02625",
+     "Moshi, arXiv 2410.00037 (§3.4.4)",
+     "Kimi-Audio, arXiv 2504.18425",
+     "Fun-Audio-Chat, arXiv 2512.20156",
+     "Qwen3.5-Omni, arXiv 2604.15804 (§2.4 ARIA)",
+     "Mini-Omni, arXiv 2408.16725"
+    ],
+    "source_quality": "高；ARIA 的具体调度算法论文没写，需标注",
+    "figures": [
+     "同一句话在五种排法下的 token 排布对照图",
+     "速率梯子：各模型输入、输出帧率"
+    ]
+   },
+   {
+    "title": "Moshi 拆解：两路音频流、inner monologue 和 160 ms 理论延迟的来历",
+    "kind": "model-case",
+    "priority": 1,
+    "points": [
+     "Helium 7B + Mimi（12.5 Hz、8×2048、1.1 kbps，语义层蒸馏自 WavLM）+ RQ-Transformer（Depth 6 层，每个码本位置独立参数）",
+     "式(6)：17 条流（文本 + Moshi 语义 + 7 条延迟声学 + 用户 8 条）",
+     "展平会是每秒 100 步，RQ-Transformer 把主干压回每秒 12.5 步",
+     "acoustic delay τ：80(1+τ) ms，消融中有 640/240/160 ms 三档",
+     "inner monologue 的 PAD/EPAD 对齐；调整文本相对音频的延迟，得到流式 ASR/TTS（→ DSM）",
+     "损失权重：语义 token 100、声学 token 1；四阶段训练（含 Fisher 学重叠说话）",
+     "后续工作：PersonaPlex、MoshiRAG、Unmute、Hibiki"
+    ],
+    "derivations": [
+     "RQ-Transformer 的条件分解",
+     "理论延迟 = 80(1+τ) ms",
+     "Mimi 码率 12.5×8×11 = 1100 bps"
+    ],
+    "prerequisites": [
+     "RVQ（tokenizer 篇）"
+    ],
+    "key_sources": [
+     "Moshi, arXiv 2410.00037 (§3.3, §3.4, §4.4, §5.3 Table 5)",
+     "kyutai-labs/moshi README",
+     "Delayed Streams Modeling, arXiv 2509.08753",
+     "PersonaPlex, arXiv 2602.06053",
+     "MoshiRAG, arXiv 2604.12928"
+    ],
+    "source_quality": "高：论文 + 开源代码 + README",
+    "figures": [
+     "17 条流 × 帧的网格，标 τ=1 的错位和 Temporal / Depth 两个方向"
+    ]
+   },
+   {
+    "title": "全双工的轮次判断可以放在四个位置：外部 VAD、hidden 分类头、token 序列、共享表示",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "半双工 + VAD 的局限：静音阈值带来延迟，也会误打断",
+     "L0–L3 分层（2606.19453）",
+     "L1：Freeze-Omni 三态头（只在 chunk 最后一帧有标签）、MinMo Full Duplex Predictor（4,000 小时人–人对话）",
+     "L2：Moshi 双流、SyncLLM 先估计用户下一块、SALMONN-omni 的 <think>/<shift>、MiniCPM-o 4.5 Omni-Flow + [listen]、DuplexOmni 480 ms 时间片、BayLing-Duplex 只加几个特殊 token",
+     "时间片预算：Moshi 80 ms / SyncLLM 160 ms / DuplexOmni 480 ms / MiniCPM-o 4.5 1 s，以及 MiniCPM-o 4.5 的片长消融",
+     "评测：Full-Duplex-Bench 四个维度（v1–v3）、TurnBench",
+     "2026 年的新问题：state inertia、说出的与播出的不一致（Self-Listening）、DuplexPO 的 RL"
+    ],
+    "derivations": [
+     "时间片序列格式 [v_k, a_k, o_k 或 [listen]]",
+     "反应延迟下界：最坏 t + 计算，平均约 t/2 + 计算",
+     "分类头与 NTP 的多任务损失"
+    ],
+    "prerequisites": [
+     "首包延迟账本那一篇"
+    ],
+    "key_sources": [
+     "A Survey of Full-Duplex Spoken Dialogue Systems, arXiv 2606.19453",
+     "Freeze-Omni, arXiv 2411.00774 (§2.4)",
+     "MinMo, arXiv 2501.06282",
+     "SyncLLM, arXiv 2409.15594",
+     "SALMONN-omni, arXiv 2505.17060",
+     "MiniCPM-o 4.5, arXiv 2604.27393 (§3, Table 1)",
+     "DuplexOmni, arXiv 2606.09186",
+     "BayLing-Duplex, arXiv 2606.14528",
+     "Full-Duplex-Bench, arXiv 2503.04721",
+     "arXiv 2606.11386, 2609.05592, 2607.07148"
+    ],
+    "source_quality": "高（论文多）；闭源产品（GPT-realtime、Gemini Live、Seeduplex）只有行为描述",
+    "figures": [
+     "全双工决策层级图 L0–L3，每层挂代表模型",
+     "不同片长的时间片序列图"
+    ]
+   },
+   {
+    "title": "多码本语音的四种自回归方式：展平、delay pattern、Depth Transformer、MTP",
+    "kind": "generic",
+    "priority": 2,
+    "points": [
+     "每帧主干步数、理论延迟、参数量对比",
+     "Moshi 的 delay 消融",
+     "Qwen3-Omni 的 MTP：80M、5 层、固定 15 步，固定 KV 空间便于 batch",
+     "Baichuan-Omni-1.5：3 层 depth transformer + 8 个分类头",
+     "LongCat：4 个 head，语义与声学错开一步",
+     "和投机解码里的 MTP 区分开"
+    ],
+    "derivations": [
+     "四种方式每帧的步数与延迟对比"
+    ],
+    "prerequisites": [
+     "RVQ",
+     "投机解码笔记（命名区分）"
+    ],
+    "key_sources": [
+     "Moshi, arXiv 2410.00037",
+     "Qwen3-Omni, arXiv 2509.17765 + HF config code_predictor_config",
+     "Baichuan-Omni-1.5, arXiv 2501.15368",
+     "LongCat-Flash-Omni, arXiv 2511.00279 (§3.2.2)"
+    ],
+    "source_quality": "高；若 tokenizer / 语音生成子领域已经覆盖，这篇应并过去",
+    "figures": [
+     "四种方式每帧的生成顺序对比"
+    ]
+   },
+   {
+    "title": "实操：在 transformers 里单步跟踪 Qwen3-Omni 的 Talker",
+    "kind": "hands-on",
+    "priority": 2,
+    "points": [
+     "_get_talker_user_parts 与 _get_talker_assistant_parts 怎么构造输入",
+     "trailing_text_hidden 每步消费一个",
+     "code predictor 生成 num_code_groups-1 = 15 步",
+     "Code2Wav chunked_decode(chunk_size=300, left_context_size=25)，总上采样 1920",
+     "用 vLLM-Omni 实测 TTFP，与 Table 2 对比"
+    ],
+    "derivations": [
+     "上采样 8·5·4·3·2·2 = 1920，24 kHz / 1920 = 12.5 Hz"
+    ],
+    "prerequisites": [
+     "Thinker–Talker 那一篇"
+    ],
+    "key_sources": [
+     "transformers models/qwen3_omni_moe/modeling_qwen3_omni_moe.py",
+     "HF Qwen/Qwen3-Omni-30B-A3B-Instruct config.json",
+     "vllm-project/vllm-omni"
+    ],
+    "source_quality": "高（代码公开），需要 GPU 实测",
+    "figures": [
+     "Talker 一步内的张量形状流"
+    ]
+   },
+   {
+    "title": "omni 服务是三级流水线：stage 拆分、异步分块与 RTF 预算",
+    "kind": "generic",
+    "priority": 2,
+    "points": [
+     "Thinker / Talker / Code2Wav 的计算特征不同",
+     "vLLM-Omni 在并发 64 下的优化：TTFP 5,884 → 2,790 → 655 ms，RTF 1.15 → 0.47",
+     "负载上来后 Talker 与 Code2Wav 先饱和，所以多开它们的副本",
+     "Qwen3-Omni Thinker → Talker 的异步 chunked prefill",
+     "LongCat 模块解耦部署与投机式 prefill→decode",
+     "与 DeepSeek-V4.1 第 8 篇的 EPD、大模型笔记的 PD 分离的关系"
+    ],
+    "derivations": [
+     "RTF < 1 的条件随并发怎么变",
+     "整段交付与按块交付的 TTFP 对比"
+    ],
+    "prerequisites": [
+     "PD 分离笔记",
+     "serving cache 篇"
+    ],
+    "key_sources": [
+     "vLLM blog 2026-07-01 qwen3-omni-optimization",
+     "vLLM-Omni, arXiv 2602.02204",
+     "LongCat-Flash-Omni, arXiv 2511.00279 (§6)",
+     "Qwen3-Omni, arXiv 2509.17765 (§2.5)"
+    ],
+    "source_quality": "中高：博客数字详细；vLLM-Omni 论文本次未精读",
+    "figures": [
+     "三级流水线 Gantt：整段交付 vs async chunk"
+    ]
+   },
+   {
+    "title": "快慢两层：实时语音模型怎么接上推理与工具",
+    "kind": "generic",
+    "priority": 2,
+    "points": [
+     "快速前端与深度后端之间的矛盾",
+     "KAME：后端 LLM 的文本实时注入；MoshiRAG：异步检索",
+     "RelayS2S：快路径投机说前缀、慢路径接着说、校验器决定交接（P90 81 ms vs 1,006 ms）",
+     "DuplexOmni 与 Realtime-Venus 的交互层 + 思考层",
+     "Qwen3-Omni 解耦文本后可插外部模块",
+     "闭源侧：GPT-Realtime-2（GPT-5 级推理）、Gemini Live extended-thinking"
+    ],
+    "derivations": [
+     "快慢两路的延迟与正确率权衡（以 RelayS2S 的数字为例）"
+    ],
+    "prerequisites": [
+     "全双工那一篇"
+    ],
+    "key_sources": [
+     "KAME, arXiv 2510.02327",
+     "MoshiRAG, arXiv 2604.12928",
+     "RelayS2S, arXiv 2603.23346",
+     "DuplexOmni, arXiv 2606.09186",
+     "Realtime-Venus, arXiv 2609.13814",
+     "DuplexPO, arXiv 2607.07148"
+    ],
+    "source_quality": "中：多为 2026 年新论文，数字较少",
+    "figures": [
+     "快层 / 慢层异步协作时序图"
+    ]
+   },
+   {
+    "title": "从级联到全双工：语音对话系统的五种形态",
+    "kind": "lineage",
+    "priority": 3,
+    "points": [
+     "级联 → 对齐式（LLaMA-Omni、Freeze-Omni、MinMo）→ 原生交错（GLM-4-Voice、Kimi-Audio、Step-Audio 2）→ Thinker–Talker omni → 全双工 + 异步思考",
+     "每类写清机制、代表模型、延迟数字",
+     "按 post-style 的 overview 规范写"
+    ],
+    "derivations": [],
+    "prerequisites": [],
+    "key_sources": [
+     "本笔记 §1 全部来源"
+    ],
+    "source_quality": "高；适合等 P1 各篇写完后作为 omni 部分的入口",
+    "figures": [
+     "五种形态的结构对比图"
+    ]
+   },
+   {
+    "title": "音视频流怎么同步进一条序列：TMRoPE、2 秒块交错和文本时间戳",
+    "kind": "generic",
+    "priority": 3,
+    "points": [
+     "Qwen2.5-Omni：每 40 ms 一个时间 ID，2 s 块内先视觉后音频",
+     "Qwen3-Omni：改为 80 ms，去掉固定 2 s 块，mrope_section [24,20,20]",
+     "Qwen3.5-Omni：改为文本时间戳（长视频时间 ID 太稀疏）",
+     "LongCat：文本时间戳 + 稀疏 / 稠密采样"
+    ],
+    "derivations": [
+     "时间 ID 与帧率的换算"
+    ],
+    "prerequisites": [
+     "RoPE / M-RoPE"
+    ],
+    "key_sources": [
+     "arXiv 2503.20215 §2.2",
+     "arXiv 2509.17765 §2.3",
+     "arXiv 2604.15804 §2.3, §3",
+     "arXiv 2511.00279 §2.4"
+    ],
+    "source_quality": "高；和位置编码子领域重叠大，建议并入那边",
+    "figures": [
+     "三代时间编码对照"
+    ]
+   }
+  ],
+  "scope_judgments": [
+   "speech tokenizer / codec 的设计（Mimi 语义蒸馏、CosyVoice S3、RVQ / FSQ、码率与重建质量）归语音 tokenizer 子领域；本块只用帧率、码本数、码率三个数",
+   "音频编码器（Whisper、AuT、SenseVoice 的训练）归音频理解子领域；本块只关心能否按块流式、输出帧率多少",
+   "TMRoPE / M-RoPE 归位置编码子领域；本块只讲流式输入为什么需要绝对时间（候选 P3-b 建议并过去）",
+   "flow matching / DiT vocoder 的细节归语音生成子领域；本块只讲感受野怎么影响首包",
+   "多码本自回归（P2-a）与语音生成子领域重叠；若那边写了，这里只链接",
+   "图像生成（Ming-Omni 的 Ming-Lite-Uni、MiniMax H3 的音视频生成）不进本块",
+   "闭源产品（GPT-Realtime、Gemini Live、Seeduplex）只写有日期、有官方出处的事实，不推测架构",
+   "Qwen3-Omni 的层号、码本数、Code2Wav 结构属于模型特有细节，文章里要标「config / 代码可见」；Thinker–Talker、交错比例、延迟账本是通用机制，放知识类文章"
+  ],
+  "overlaps_existing": [
+   "大模型笔记 llm-serving-cache（2026-09-05）：多轮对话的 KV / 前缀复用、调度；omni 服务篇引用，不重写",
+   "drafts/llm-perf/refs/partial-pd-disaggregation.md：PD 分离；三级 stage 拆分和 LongCat 的 PD 部署要引用",
+   "drafts/llm-perf/refs/partial-speculative-decoding.md：投机解码里的 MTP，要和 Qwen3-Omni 的残差码本 MTP 区分命名",
+   "drafts/llm-arch/refs/positional-encoding.md：RoPE 基础，TMRoPE 只讲时间轴的改动",
+   "drafts/llm-arch/refs/moe-generic.md：Thinker / Talker 的 MoE 只用一句话带过",
+   "Kimi K3 第 6 篇 MoonViT-V2（时间池化）：视频输入的 token 数引用它",
+   "Kimi K3 第 7、8 篇的「ViT 计算塞进流水线气泡」：训练侧与 LongCat 的 modality-decoupled parallelism 对照",
+   "DeepSeek-V4.1 第 8 篇 EPD 分离部署：omni 三级流水线服务篇引用"
+  ],
+  "newest_2025_2026": [
+   "2025-09-22 Qwen3-Omni（arXiv 2509.17765）：MoE Thinker/Talker、AuT、16 码本 + MTP、因果 Code2Wav，首包 234 ms",
+   "2025-11 LongCat-Flash-Omni（2511.00279）：560B-A27B，4 码本 16.67 Hz，VAD 与 prefill 重叠，投机式 prefill→decode 切换",
+   "2025-11 vLLM-Omni 开源；论文 arXiv 2602.02204（2026-02-02）；2026-07-01 博客：Qwen3-Omni 在并发 64 下 TTFP 5,884 → 655 ms",
+   "2025-12 Fun-Audio-Chat（2512.20156）：5 Hz 主干 + 25 Hz 输出头",
+   "2026-01/02 PersonaPlex（2602.06053，基于 Moshi）；HyperCLOVA X 8B Omni（2601.01792）；Covo-Audio（2602.09823）",
+   "2026-03-26 gemini-3.1-flash-live-preview；2026-09-15 gemini-3.8-live GA（Gemini API changelog）",
+   "2026-04-09 字节 Seeduplex 原生全双工上线豆包",
+   "2026-04-21 Qwen3.5-Omni（2604.15804）：Hybrid Attention MoE、ARIA、6.25 Hz AuT、256k 上下文，仅 API",
+   "2026-04-30 MiniCPM-o 4.5（2604.27393）：9B 全双工 omni，Omni-Flow 时间片 + [listen]",
+   "2026-05-07 OpenAI GPT-Realtime-2（GPT-5 级推理）",
+   "2026-06 DuplexOmni（2606.09186）、BayLing-Duplex（2606.14528）、全双工综述 L0–L3（2606.19453）、state inertia（2606.11386）",
+   "2026-07-08 DuplexPO（2607.07148）：把何时说与说什么分开，用 RL 优化",
+   "2026-09 Self-Listening（2609.05592）、Realtime-Venus（2609.13814）、vLLM-Omni 0.30 全双工 session 服务"
+  ],
+  "misconceptions": [
+   "「234 ms 首包延迟 = 用户说完到听到回答」：Qwen3-Omni 从尾包预处理算起，不含端点检测（LongCat 给出 600–700 ms）和网络；各论文的延迟口径不同，不能横向比",
+   "「端到端就是不经过文本」：Qwen 的 Thinker、MinMo、GLM-4-Voice、Moshi 的 inner monologue 都先出文本或同时出文本；完全不用文本的是少数",
+   "「Talker 要等 Thinker 写完整段文本」：Qwen3-Omni 的 Talker 每帧消费一个文本 embedding，首包只需 1 个文本 token",
+   "「Talker 接的是 Thinker 最后一层 hidden」：Qwen3-Omni 的文本只走 token embedding，多模态位置走第 24 层（中间层）hidden，这个层号只在 config 里看得到",
+   "「全双工 = 能被打断」：半双工 + VAD 也能停播；全双工指边生成边消费输入，并由模型自己决定开口、停下、附和",
+   "「16 个码本要跑 16 次大模型」：主干每帧一步，残差码本由 80M 的 MTP 或小 Depth Transformer 补齐；这里的 MTP 也不是投机解码的 draft",
+   "「Qwen3-Omni 的 Code2Wav 是纯卷积」：config 里有 8 层滑窗（72 帧）因果 Transformer 在 ConvNeXt 上采样之前，但它只看左侧上下文，仍可单帧流式",
+   "「帧率 / 时间片越短越好」：低帧率要更多码本；MiniCPM-o 4.5 的消融显示 0.1–0.2 s 时间片的质量明显不如 1 s",
+   "「RTF < 1 就一定流畅」：RTF 随并发上升（0.47 → 0.66），vLLM-Omni 的基线在并发 64 时是 1.15；首块怎么交付决定第一段能否接上"
+  ],
+  "open_questions": [
+   "Qwen3.5-Omni 的 Talker codec 帧率、码本数、参数量都未公开；「仍是 12.5 Hz」只是由 RTF ≈ Talker TPOP / 80 ms 反推的结论",
+   "ARIA 的具体调度算法（训练时怎么构造序列、推理时怎么选模态）论文没写",
+   "Qwen2.5-Omni 的 qwen-tts-tokenizer 帧率：由 config 推得约 50 Hz，未核实；transformers 里 DiT block_size 的文档默认值（64）与代码默认值（24）不一致",
+   "Qwen3-Omni Table 2 中 6 并发 RTF（按式算 0.64，表中 0.66）和视频总延迟（按行加 2287，表中 2284）的小差异",
+   "GPT-4o 232/320 ms 的测量口径；OpenAI server_vad 的 silence_duration_ms 默认值",
+   "gpt-realtime-2.1、SeedRealtime、MiMo-V2-Omni、Ming-flash-omni 2.0 的日期只来自二手来源",
+   "vLLM-Omni 论文 2602.02204 未精读；LongCat-Audio-Codec 的独立报告 arXiv 号未核实",
+   "Step-Audio 2 的交错比例、Kimi-Audio 推理时两个 head 的相对延迟没有具体数",
+   "MiniCPM-o 2.6 的 TDM 时间片长度；VITA-1.5「4 s → 1.5 s」只见于 README",
+   "本次会话的 WebSearch 配额用完了，2026 年可能还有遗漏的 omni 发布（如 Step-Audio、Kimi 新版本）"
+  ]
+ },
+ {
+  "key": "visual-generation-unified",
+  "file": "/home/ljb/JavaZeroo.github.io/drafts/mm/survey/visual-generation-unified.md",
+  "one_line": "This area answers three things: how an image becomes a token that can be decoded back to pixels (discrete codebook or continuous latent); how many sequential steps and how much compute generating one image costs (raster AR, next-scale, diffusion, diffusion inside the LLM); and which four design choices a single model makes when it both reads and draws images (representation, generation head, parameter sharing, attention mask).",
+  "candidate_posts": [
+   {
+    "title": "生成用的视觉 tokenizer 要能解码回像素：VQ、LFQ、FSQ、IBQ 的目标函数与码本坍缩",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "理解侧 patch 与生成侧 token 的区别",
+     "VQ-VAE 三项损失与 straight-through（β=0.25）",
+     "码本坍缩成因：只有被选中码字有梯度",
+     "LFQ sign 量化+熵惩罚 / FSQ 隐式码本 ∏L_i / IBQ 全码字 softmax 直通",
+     "每 token 比特数与压缩率",
+     "TiTok 1D tokenizer（256² 只要 32 token）与 VAR 多尺度残差 tokenizer"
+    ],
+    "derivations": [
+     "z_q = z_e + sg(e−z_e) 与 L = L_rec + ‖sg[z_e]−e‖² + β‖z_e−sg[e]‖²",
+     "LFQ Index(z)=Σ2^{i−1}1{z_i>0} 与 L_ent=E[H(q)]−H[E(q)]",
+     "IBQ Ind = Ind_hard − sg[Ind_soft] + Ind_soft",
+     "压缩率账：256²×3×8bit vs 256×14bit ≈ 439×（计算）"
+    ],
+    "prerequisites": [
+     "embedding 与 argmax"
+    ],
+    "key_sources": [
+     "VQ-VAE 1711.00937",
+     "VQGAN 2012.09841",
+     "MAGVIT-v2 2310.05737",
+     "FSQ 2309.15505",
+     "IBQ 2412.02692",
+     "TiTok 2406.07550",
+     "LlamaGen 2406.06525 + github.com/FoundationVision/LlamaGen"
+    ],
+    "source_quality": "充足：论文齐全，LlamaGen/Open-MAGVIT2/VAR 有代码",
+    "figures": [
+     "四种量化的几何图（VQ 最近邻 / LFQ 超立方体顶点 / FSQ 网格 / IBQ softmax）"
+    ]
+   },
+   {
+    "title": "重建分数不决定生成质量：latent 空间的维度、结构与语义对齐",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "SD-VAE f8c4 → 16 通道 → DC-AE f32/f64",
+     "VA-VAE 的重建-生成矛盾（f16d32 rFID 0.26/gFID 22.62 vs 加 VF loss 0.28/15.82）",
+     "REPA（第 8 层对齐 DINOv2，λ=0.5，17.5× 收敛）/ REPA-E",
+     "RAE、Scale-RAE、SVG：用冻结表征编码器当 latent",
+     "JiT：回到像素的 x-prediction",
+     "工业侧 f16c64（Qwen-Image-2.0）、f16c32（HunyuanImage 3.0）、FLUX.2 32 通道"
+    ],
+    "derivations": [
+     "REPA 损失 L = L_velocity + λ·L_REPA",
+     "每像素浮点数 vs token 数两本账：f16c64 与 f8c16 每像素都是 0.25 个浮点数，但 token 数少 4 倍"
+    ],
+    "prerequisites": [
+     "P1 tokenizer",
+     "P3 扩散最小集"
+    ],
+    "key_sources": [
+     "LDM 2112.10752",
+     "DC-AE 2410.10733",
+     "VA-VAE 2501.01423",
+     "REPA 2410.06940",
+     "RAE 2510.11690",
+     "Scale-RAE 2601.16208",
+     "JiT 2511.13720",
+     "Qwen-Image-2.0 2605.10730",
+     "Qwen-Image-VAE-2.0 2605.13565"
+    ],
+    "source_quality": "充足；Qwen-Image-VAE-2.0 的具体数字需读全文",
+    "figures": [
+     "重建-生成权衡散点（VA-VAE 表 2）"
+    ]
+   },
+   {
+    "title": "给 LLM 开发者的扩散最小集：从 DDPM 的噪声预测到 rectified flow 的速度场",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "前向加噪 q(x_t|x_0)",
+     "ε/x/v 三种预测与互换",
+     "rectified flow 直线路径与 v=ε−x_0",
+     "logit-normal 时间采样与分辨率 shift（SD3 在 1024² 取 α=3）",
+     "CFG 公式与 batch 翻倍",
+     "少步方法：consistency、DMD、MeanFlow、Drifting（1-NFE FID 1.54）"
+    ],
+    "derivations": [
+     "L_simple 与 L_CFM",
+     "x̂_0 = x_t − t·v",
+     "t_m = √(m/n)t_n / (1+(√(m/n)−1)t_n)",
+     "ε̃ = ε_u + s(ε_c − ε_u)"
+    ],
+    "prerequisites": [
+     "高斯分布与条件期望"
+    ],
+    "key_sources": [
+     "DDPM 2006.11239",
+     "Flow Matching 2210.02747",
+     "Rectified Flow 2209.03003",
+     "SD3 2403.03206",
+     "CFG 2207.12598",
+     "EDM 2206.00364",
+     "Drifting 2602.04770"
+    ],
+    "source_quality": "充足",
+    "figures": [
+     "ε/x/v 向量关系 + 直线 vs 曲线路径"
+    ]
+   },
+   {
+    "title": "DiT 与 MMDiT：一张图在扩散 Transformer 里是多少个 token、每步多少 FLOPs",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "patchify 公式 N=(H/(f·p))(W/(f·p))",
+     "adaLN-Zero",
+     "文本注入三形态：cross-attn（Wan）/ MMDiT 双流（SD3、Qwen-Image 60 层）/ 单流（Z-Image S3-DiT）与混合（FLUX.1 19+38、FLUX.2 8+48）",
+     "文本编码器换成 LLM/VLM（Qwen2.5-VL、Mistral-3 24B、Qwen3）",
+     "RoPE 轴拆分 [16,56,56] / [32,32,32,32] / MSRoPE",
+     "以 config 走一遍：Qwen-Image 1328² → 6889 token"
+    ],
+    "derivations": [
+     "token 数公式与 DiT 的「p 减半 FLOPs×4」",
+     "每步 FLOPs = 2·参数·N + 注意力项；CFG ×2",
+     "in_channels 64 = 16 ch × 2×2 patch"
+    ],
+    "prerequisites": [
+     "P3",
+     "站内 RoPE 调研 drafts/llm-arch/refs/positional-encoding.md"
+    ],
+    "key_sources": [
+     "DiT 2212.09748",
+     "SD3 2403.03206",
+     "Qwen-Image 2508.02324 + HF Qwen/Qwen-Image config",
+     "flux src/flux/util.py",
+     "flux2 src/flux2/model.py",
+     "Z-Image 2511.22699"
+    ],
+    "source_quality": "充足；FLUX 的 HF config 需要登录，改用 GitHub 代码",
+    "figures": [
+     "三种文本注入方式块图",
+     "token 数对照条形图"
+    ]
+   },
+   {
+    "title": "自回归画图有三条路：raster 逐 token、next-scale 与连续 token 的 diffusion loss",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "LlamaGen：CFG 作用在 logits 上，vLLM 加速 3.26–4.14×，3.1B 模型 FID 2.18",
+     "MaskGIT/Show-o 并行揭开（约 20 步）",
+     "VAR 尺度金字塔：10 个尺度共 680 token，块因果掩码，FID 1.73",
+     "Infinity bitwise 生成",
+     "MAR per-token 去噪头（3 块×1024），FID 1.55",
+     "NextStep-1：14B 主干 + 157M flow head",
+     "X-Omni：用 GRPO 修复离散 AR"
+    ],
+    "derivations": [
+     "VAR 引理 B.1：Σi² = O(n⁶) 的前提是不用 KV cache；用 KV cache 时 raster AR 也是 O(n⁴)，VAR 省的是串行步数 O(n²)→O(log n)",
+     "680 = Σ patch_nums²",
+     "MAR L = E‖ε − ε_θ(x_t|t,z)‖²"
+    ],
+    "prerequisites": [
+     "P1",
+     "P3"
+    ],
+    "key_sources": [
+     "LlamaGen 2406.06525",
+     "VAR 2404.02905 + 代码 utils/arg_util.py",
+     "MAR 2406.11838",
+     "Infinity 2412.04431",
+     "NextStep-1 2508.10711",
+     "X-Omni 2507.22058"
+    ],
+    "source_quality": "充足",
+    "figures": [
+     "VAR 尺度金字塔 + 串行步数对比"
+    ]
+   },
+   {
+    "title": "统一模型的设计空间：同时看图和画图要做的四个选择",
+    "kind": "lineage",
+    "priority": 1,
+    "points": [
+     "四个轴：视觉表征共享/解耦、生成头（离散 NTP / LLM 内嵌扩散 / 外接扩散 / 离散扩散）、参数共享（dense/MoT/MoE）、注意力掩码",
+     "用 16 个模型落点（Chameleon→Janus-Pro→Transfusion→BAGEL→HunyuanImage 3.0→Emu3.5→ERNIE 5.0→SenseNova-U1）",
+     "「条件生成器」（Qwen-Image、FLUX.2）不算统一",
+     "2023–2026 时间线与收敛方向"
+    ],
+    "derivations": [
+     "不推公式；画每一类在训练时一张图的序列形态"
+    ],
+    "prerequisites": [
+     "P1",
+     "P3"
+    ],
+    "key_sources": [
+     "统一模型综述 2505.02567",
+     "NMM 路线图 2605.25343",
+     "§4 对照表中各论文"
+    ],
+    "source_quality": "充足；需按 post-style references/overview.md 的总览规范写",
+    "figures": [
+     "设计空间网格",
+     "训练序列形态图",
+     "2023–2026 时间线"
+    ]
+   },
+   {
+    "title": "把扩散塞进 LLM：Transfusion 的混合损失、注意力掩码与 BAGEL 的 MoT",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "L = L_LM + 5·L_DDPM，文本因果、图内双向，BOI/EOI",
+     "在 Transfusion 论文的对比条件下，用 Chameleon 1/34 的算力追平 T2I FID",
+     "BAGEL MoT：复制全部参数成两个专家并硬路由；noisy/clean VAE token 与 ViT token",
+     "HunyuanImage 3.0：广义因果注意力 + 80B MoE（13B 激活）",
+     "Show-o2 flow head",
+     "KV cache 存哪份；BAGEL 能力出现顺序（0.18T / 0.68T / 3.61T token）"
+    ],
+    "derivations": [
+     "混合损失与掩码构造",
+     "训练序列里一张图出现几份（noisy + clean + ViT）"
+    ],
+    "prerequisites": [
+     "P3",
+     "P6"
+    ],
+    "key_sources": [
+     "Transfusion 2408.11039",
+     "BAGEL 2505.14683 + github.com/ByteDance-Seed/Bagel",
+     "HunyuanImage 3.0 2509.23951",
+     "Show-o2 2506.15564",
+     "JanusFlow 2411.07975"
+    ],
+    "source_quality": "充足",
+    "figures": [
+     "注意力掩码并排图"
+    ]
+   },
+   {
+    "title": "全离散的 early-fusion：从 Chameleon 的训练发散到 Emu3.5 的并行解码",
+    "kind": "lineage",
+    "priority": 2,
+    "points": [
+     "同一词表 NTP",
+     "Chameleon 的 norm 增长、QK-Norm、z-loss 10⁻⁵log²Z",
+     "Emu3 的视觉 loss 权重 0.5",
+     "Liquid 的规模观察",
+     "Emu3.5：34.1B、约 13T token（视频交错为主）、DiDA 约 20×",
+     "ERNIE 5.0：next-scale + 扩散 refiner",
+     "LongCat-Next dNaViT",
+     "离散路线靠语义 tokenizer + RL 回归"
+    ],
+    "derivations": [
+     "DiDA 掩码",
+     "z-loss"
+    ],
+    "prerequisites": [
+     "P1",
+     "P5",
+     "P6"
+    ],
+    "key_sources": [
+     "Chameleon 2405.09818",
+     "Emu3 2409.18869",
+     "Liquid 2412.04332",
+     "Emu3.5 2510.26583",
+     "ERNIE 5.0 2602.04705",
+     "LongCat-Next 2603.27538"
+    ],
+    "source_quality": "充足；ERNIE 5.0 tokenizer 细节需读全文",
+    "figures": [
+     "注意力掩码图中的 DiDA 部分"
+    ]
+   },
+   {
+    "title": "冻结 MLLM 外接扩散：query、语义特征与 VLM 隐状态三种接口",
+    "kind": "generic",
+    "priority": 2,
+    "points": [
+     "MetaQuery：256 个 query + 24 层 connector",
+     "BLIP3-o：生成 64 个 CLIP 特征，先训理解再训生成",
+     "Qwen-Image 用 VLM 末层隐状态做条件",
+     "Bifrost-1 patch 级 CLIP latent",
+     "OmniGen2 解耦解码",
+     "InternVL-U 4B MMDiT 头",
+     "UniCom：transfusion 式比 query 式收敛快"
+    ],
+    "derivations": [
+     "接口维度与 token 数对照"
+    ],
+    "prerequisites": [
+     "P4",
+     "P6"
+    ],
+    "key_sources": [
+     "MetaQuery 2504.06256",
+     "BLIP3-o 2505.09568",
+     "OmniGen2 2506.18871",
+     "Bifrost-1 2508.05954",
+     "InternVL-U 2603.09877",
+     "UniCom 2603.10702"
+    ],
+    "source_quality": "充足",
+    "figures": [
+     "训练序列形态图（MetaQuery 列）"
+    ]
+   },
+   {
+    "title": "语义 token 与像素 token 的矛盾：统一 tokenizer 的五种做法",
+    "kind": "generic",
+    "priority": 2,
+    "points": [
+     "Janus 解耦的动机",
+     "VILA-U 对比损失",
+     "UniTok：瓶颈在离散容量，不在损失冲突；MCQ 8×4096",
+     "TokenFlow 双码本共享 index",
+     "TA-Tok 用词嵌入初始化码本",
+     "Manzano 混合 adapter（FSQ 64K）",
+     "TUNA/UniCom 连续统一表征",
+     "RecA 自重建对齐：GenEval 0.73→0.90"
+    ],
+    "derivations": [
+     "TokenFlow i* = argmin(d_sem + w·d_pix)",
+     "MCQ 组合词表 4096^8 = 2^96（计算）"
+    ],
+    "prerequisites": [
+     "P1",
+     "P2",
+     "P6"
+    ],
+    "key_sources": [
+     "Janus 2410.13848",
+     "VILA-U 2409.04429",
+     "UniTok 2502.20321",
+     "TokenFlow 2412.03069",
+     "Tar 2506.18898",
+     "Manzano 2509.16197",
+     "TUNA 2512.02014",
+     "RecA 2509.07295"
+    ],
+    "source_quality": "充足",
+    "figures": [
+     "设计空间网格的纵轴细化"
+    ]
+   },
+   {
+    "title": "图像编辑的关键是参考图走哪条路进模型",
+    "kind": "generic",
+    "priority": 2,
+    "points": [
+     "通道拼接（InstructPix2Pix）",
+     "序列拼接 + RoPE 虚拟时间步偏移（FLUX.1 Kontext、Z-Image-Edit）",
+     "VLM 语义 + VAE 双通道（Qwen-Image-Edit）",
+     "统一模型直接条件化",
+     "多参考图与 KV 复用（FLUX.2 klein 9B KV，最多 2.5×）",
+     "评测 GEdit/ImgEdit/KontextBench"
+    ],
+    "derivations": [
+     "参考图数 × N 的注意力代价",
+     "KV 复用省掉的比例"
+    ],
+    "prerequisites": [
+     "P4"
+    ],
+    "key_sources": [
+     "InstructPix2Pix 2211.09800",
+     "FLUX.1 Kontext 2506.15742",
+     "Qwen-Image 2508.02324",
+     "Step1X-Edit 2504.17761",
+     "ImgEdit 2505.20275",
+     "HF black-forest-labs/FLUX.2-klein-9b-kv"
+    ],
+    "source_quality": "中等：闭源编辑系统无细节",
+    "figures": [
+     "参考图三条路块图"
+    ]
+   },
+   {
+    "title": "GRPO 用到图像生成：Flow-GRPO 怎样从确定性 ODE 里造出随机策略",
+    "kind": "generic",
+    "priority": 2,
+    "points": [
+     "ODE 采样不能当策略的原因",
+     "保边缘分布的 ODE→SDE，σ_t = a√(t/(1−t))",
+     "每步高斯 log-prob 与闭式 KL",
+     "训练 10 步、推理 40 步",
+     "DanceGRPO/MixGRPO/SRPO",
+     "离散 AR 侧的 GRPO（X-Omni、Emu3.5）",
+     "reward hacking 与多样性坍缩"
+    ],
+    "derivations": [
+     "SDE 漂移项推导",
+     "D_KL = (Δt/2)(σ_t(1−t)/(2t)+1/σ_t)²‖v_θ−v_ref‖²"
+    ],
+    "prerequisites": [
+     "P3",
+     "站内 RL 内容（K3 第 10 篇）"
+    ],
+    "key_sources": [
+     "Flow-GRPO 2505.05470",
+     "DanceGRPO 2505.07818",
+     "MixGRPO 2507.21802",
+     "SRPO 2509.06942",
+     "X-Omni 2507.22058"
+    ],
+    "source_quality": "充足",
+    "figures": [
+     "ODE 轨迹 vs SDE 分叉采样"
+    ]
+   },
+   {
+    "title": "一张图的推理账：token 数、步数、CFG 与 KV 复用",
+    "kind": "hands-on",
+    "priority": 2,
+    "points": [
+     "五种推理形态的串行步数与每步工作量：raster AR、next-scale、扩散、内嵌扩散、DiDA",
+     "蒸馏：40→4 步（Qwen-Image-2.0 DMD）、8 NFE（Z-Image-Turbo、ERNIE-Image-Turbo）",
+     "CFG 使 batch 翻倍",
+     "统一模型 serving 时复用文本前缀 KV",
+     "闭源定价锚点：Gemini 2.5 Flash Image 每张图 1290 token"
+    ],
+    "derivations": [
+     "访存瓶颈 vs 算力瓶颈的 roofline 对接",
+     "每图 FLOPs 估算"
+    ],
+    "prerequisites": [
+     "P4",
+     "P5",
+     "站内 llm-serving-cache、roofline 调研"
+    ],
+    "key_sources": [
+     "LlamaGen 2406.06525",
+     "Emu3.5 2510.26583",
+     "Qwen-Image-2.0 2605.10730",
+     "Z-Image 2511.22699",
+     "Google Developers Blog Gemini 2.5 Flash Image"
+    ],
+    "source_quality": "中等：多数要自己算或实测",
+    "figures": [
+     "token 数对照条形图",
+     "五种推理形态时间线"
+    ]
+   },
+   {
+    "title": "读 config 动手：Qwen-Image 从 1328² 到 6889 个 token",
+    "kind": "hands-on",
+    "priority": 3,
+    "points": [
+     "transformer/vae/scheduler 三个 config 逐字段读",
+     "in_channels 64 的来历",
+     "RoPE axes [16,56,56]",
+     "动态 shift：seq_len 在 256 到 8192 之间插值",
+     "跑一次前向，数 token、量显存"
+    ],
+    "derivations": [
+     "token 数公式与 shift 公式的实例化"
+    ],
+    "prerequisites": [
+     "P3",
+     "P4"
+    ],
+    "key_sources": [
+     "HF Qwen/Qwen-Image configs",
+     "Qwen-Image 2508.02324"
+    ],
+    "source_quality": "充足：Apache-2.0 权重与 config 公开",
+    "figures": [
+     "config 字段到张量形状的对照图"
+    ]
+   },
+   {
+    "title": "视频生成的 token 账：3D 因果 VAE、时空 patch 与百万级序列",
+    "kind": "generic",
+    "priority": 2,
+    "points": [
+     "因果 3D 卷积为什么让首帧单独编码",
+     "Wan VAE 分块编码 + feature cache",
+     "L=(1+T/4)·H/16·W/16：81 帧 720p → 75,600 token",
+     "Wan 2.2 的 4×16×16",
+     "每层 FLOPs ∝ L(αbsh²+βbs²h)，1M token 时注意力占比可达 95%，DiT 激活系数 γ>60",
+     "2D Context Parallel（Ring 外层、Ulysses 内层）把通信占比降到 1% 以下",
+     "用 cross-attn 注入文本"
+    ],
+    "derivations": [
+     "视频 token 公式",
+     "FLOPs 与激活账"
+    ],
+    "prerequisites": [
+     "P3",
+     "P4",
+     "站内 llm-parallel-overview（CP）、llm-memory-ledger"
+    ],
+    "key_sources": [
+     "Wan 2503.20314 + Wan2.1/Wan2.2 configs",
+     "MAGVIT-v2 2310.05737",
+     "HunyuanVideo 2412.03603"
+    ],
+    "source_quality": "充足",
+    "figures": [
+     "视频 token 账瀑布图"
+    ]
+   },
+   {
+    "title": "自回归视频与世界模型：Diffusion Forcing、Self-Forcing 与流式生成",
+    "kind": "generic",
+    "priority": 3,
+    "points": [
+     "每帧使用不同噪声级",
+     "训练与推理的分布错位，以及 Self-Forcing 的修正",
+     "视频扩散里怎么用 KV cache（CausVid、LongLive）",
+     "MAGI-1",
+     "把 Emu3.5、Cosmos 叫作世界模型时，这个说法到哪为止"
+    ],
+    "derivations": [
+     "Diffusion Forcing 目标",
+     "Self-Forcing rollout 损失"
+    ],
+    "prerequisites": [
+     "P3",
+     "P15"
+    ],
+    "key_sources": [
+     "Diffusion Forcing 2407.01392",
+     "CausVid 2412.07772",
+     "Self Forcing 2506.08009",
+     "MAGI-1 2505.13211",
+     "LongLive 2509.22622",
+     "Cosmos 2501.03575"
+    ],
+    "source_quality": "中等",
+    "figures": [
+     "逐帧噪声级与因果掩码图"
+    ]
+   },
+   {
+    "title": "BAGEL 逐模块读：MoT、三类视觉 token 与 5T token 的训练配方",
+    "kind": "model-case",
+    "priority": 3,
+    "points": [
+     "把 P7 的通用机制落到开源代码",
+     "MoT 硬路由实现",
+     "三类 token 的构造",
+     "四阶段数据配比"
+    ],
+    "derivations": [
+     "参数与激活账"
+    ],
+    "prerequisites": [
+     "P7"
+    ],
+    "key_sources": [
+     "BAGEL 2505.14683",
+     "github.com/ByteDance-Seed/Bagel"
+    ],
+    "source_quality": "充足：论文 + 代码 + 权重",
+    "figures": [
+     "BAGEL 架构总图"
+    ]
+   },
+   {
+    "title": "闭源图像生成系统公开了什么、没公开什么",
+    "kind": "generic",
+    "priority": 3,
+    "points": [
+     "GPT-4o 原话「autoregressive model natively embedded」",
+     "GPT Image 2 只有二手信息",
+     "Gemini Image 的 thinking + 中间图、参考图上限、每图 token 计费",
+     "Seedream 3.0/4.0 有报告，4.5/5.0 没有"
+    ],
+    "derivations": [],
+    "prerequisites": [
+     "P6"
+    ],
+    "key_sources": [
+     "GPT-4o System Card Addendum: Native image generation",
+     "ai.google.dev/gemini-api/docs/image-generation",
+     "Google Developers Blog",
+     "Seedream 4.0 2509.20427"
+    ],
+    "source_quality": "薄：官方只给产品级信息",
+    "figures": [
+     "已公开 / 未公开对照表"
+    ]
+   }
+  ],
+  "scope_judgments": [
+   "视频生成进专栏，但只写 2 篇通用机制：视频 token 账加 CP，自回归视频与世界模型。理由一：视频和图像共用因果 3D VAE、DiT、flow matching，统一模型（Emu3.5、Show-o2、TUNA、PixelUMM）已经直接把视频纳入。理由二：百万级序列的系统问题和站内并行文章接得上。Sora/Veo/Kling 不按产品逐个写，因为没有架构论文，写出来的数字没有出处",
+   "音视频联合生成（Seedance 1.5/2.0、Kling-Omni、Wan 的 1D 音频 VAE）归 omni 子领域，本子领域只交叉引用",
+   "Qwen-Image、FLUX.2、Z-Image 这类「VLM 当条件编码器 + 独立 DiT」的模型放进 DiT/MMDiT 与编辑两篇，不放进统一模型谱系，避免读者把它们当成统一模型",
+   "理解侧编码器（SigLIP、NaViT、MoonViT、DeepSeek-ViT）不在本子领域展开，归视觉编码器子领域；这里只讲生成侧为什么需要另一种表征",
+   "闭源系统只单列一篇「公开了什么」，正文其他地方不拿它们当架构例子",
+   "model-case 只保留 BAGEL 一篇（论文、代码、权重都开源，且 MoT 有代表性）；HunyuanImage 3.0、Emu3.5 作为通用文章里的主例，不单独成篇",
+   "离散扩散 LLM 统一路线（MMaDA、Lumina-DiMOO、LLaDA2.0-Uni）在谱系篇里占一类，不单独成篇；如果专栏之后要写 dLLM 文本侧，再合并"
+  ],
+  "overlaps_existing": [
+   "K3 第 6 篇 MoonViT-V2 和 DeepSeek-V4.1 第 7 篇 DeepSeek-ViT 讲的是理解侧编码器；本专栏讲生成侧 tokenizer 时，只用一句话加链接点出两者的差别",
+   "「大模型笔记」的并行总览（llm-parallel-overview，含 CP/Ulysses）和显存账本（llm-memory-ledger）：视频 DiT 那一篇（P15）直接引用，只补双向注意力、无 KV cache、多步采样带来的差异",
+   "llm-serving-cache 和 roofline 调研（drafts/llm-perf/refs/roofline-fusion.md、inference-compute.md）：推理账（P13）里的访存/算力瓶颈公式直接引用",
+   "RoPE 调研（drafts/llm-arch/refs/positional-encoding.md）：P4 讲多轴 RoPE（[16,56,56]、MSRoPE、Native RoPE）时只讲 2D/3D 扩展的部分",
+   "MoE 调研（drafts/llm-arch/refs/moe-generic.md）：讲 HunyuanImage 3.0 和 ERNIE 5.0 的 MoE 时只引用；MoT 与 MoE 的区别由本专栏讲",
+   "norm/residual 调研：Chameleon 的 QK-Norm 与 z-loss 引用已有的 norm 内容",
+   "K3 第 7、8 篇的「动态 CP 切大图」「ViT 塞进流水线气泡」是理解侧系统问题，与本专栏的生成侧推理账只做交叉链接",
+   "DeepSeek-V4.1 第 8 篇的 EPD 分离：P13 在讲统一模型 serving 时可以引用",
+   "K3 第 10 篇的 RL serving：P12 Flow-GRPO 中的 GRPO 基础直接引用"
+  ],
+  "newest_2025_2026": [
+   "2025-07-29 X-Omni：GRPO 让离散 AR 图像生成追上扩散，可以不用 CFG（2507.22058）",
+   "2025-08-04 Qwen-Image：20B MMDiT（60 层），以 Qwen2.5-VL 为条件（2508.02324）",
+   "2025-08-14 NextStep-1：14B AR 主干 + 157M flow head，连续 token（2508.10711）",
+   "2025-08 Gemini 2.5 Flash Image：每张图按 1290 个 output token 计费（Google Developers Blog）",
+   "2025-09-19 Apple Manzano：混合 tokenizer，在 300M–30B 规模下理解与生成几乎没有冲突（2509.16197）",
+   "2025-09-28 HunyuanImage 3.0：80B MoE（13B 激活）原生多模态，Transfusion 式，已开源（2509.23951）",
+   "2025-10-13 RAE：用冻结的表征编码器当 latent 空间（2510.11690）；2026-01-22 Scale-RAE 扩展到文生图（2601.16208）",
+   "2025-10-30 Emu3.5：34B 全离散，约 13T token，DiDA 并行解码约 20× 提速（2510.26583）",
+   "2025-11-17 JiT：在像素空间直接预测 x 的纯 ViT（2511.13720）",
+   "2025-11-25 FLUX.2 [dev] 32B，以 Mistral-3 24B 为条件；2026-01-15 FLUX.2 [klein] 4 步蒸馏，9B KV 版复用参考图 KV（flux2 README）",
+   "2025-11-27 Z-Image：6B 单流 DiT，训练共 314K H800 GPU 小时，Turbo 版 8 NFE（2511.22699）",
+   "2025-12-01 TUNA：VAE 与表征编码器级联得到统一连续表征（2512.02014）",
+   "2026-02-04 ERNIE 5.0：2.4T 统一 AR，图像用 next-scale + 扩散 refiner（2602.04705）；同日 Drifting 一步生成（2602.04770）",
+   "2026-02-10 Qwen-Image-2.0 发布，2026-05-12 出技术报告：Qwen3-VL 条件 + MMDiT，f16c64 VAE，DMD 蒸馏到 4 步（2605.10730），VAE 另有报告（2605.13565）",
+   "2026-03-10 InternVL-U：4B，MLLM + MMDiT 生成头（2603.09877）；2026-03-11 UniCom（2603.10702）",
+   "2026-03-29 LongCat-Next：全离散原生多模态，dNaViT 支持任意分辨率的离散 tokenizer（2603.27538）",
+   "2026-04-15 Seedance 2.0：音视频联合生成，接受 4 种输入模态（2604.14148）",
+   "2026-04-22 LLaDA2.0-Uni：MoE 离散扩散 LLM + SigLIP-VQ + 扩散解码器（2604.20796）",
+   "2026-05-12 SenseNova-U1：不用视觉编码器也不用 VAE，32×32 像素 patch，像素空间 flow matching，MoT（2605.12500）；2026-09-10 U1.5 原生支持 4K（2609.11929）",
+   "2026-06-11 HYDRA-X：用单个 ViT 统一图像与视频 tokenizer（2606.13289）",
+   "2026-09-01 理解-生成协同的受控研究：两个目标被迫走同一计算路径时，一方会压制另一方（2609.01607）",
+   "2026-09-29 PixelUMM（NVIDIA）：在像素空间统一图像与视频的理解和生成（2609.38597）"
+  ],
+  "misconceptions": [
+   "「GPT-4o 是逐 token 直接画像素」：官方只说它是 natively embedded 的 autoregressive model，tokenizer、解码器、步数都没有公开",
+   "「统一模型就是一个共享的视觉 tokenizer」：Janus、BAGEL、HunyuanImage 3.0 都把理解侧和生成侧的视觉表征分开",
+   "「自回归必须是离散 token」：MAR、NextStep-1 用每个 token 一个 diffusion loss 生成连续 token",
+   "「VAE 重建越好，生成越好」：VA-VAE 表 2 显示 rFID 几乎不变时 gFID 可以差很多",
+   "「码本越大越好」：普通 VQ 的大码本利用率会掉；LFQ/FSQ/IBQ 才让大词表同时改善重建和生成",
+   "「VAR 比 raster AR 少两个数量级计算」：O(n⁶) 的前提是不用 KV cache；用 KV cache 时两者都是 O(n⁴)，VAR 省的是串行步数",
+   "「flow matching 和扩散是两类模型」：rectified flow 只是一种插值路径加一种速度参数化；x、ε、v 三种预测可以互相换算",
+   "「CFG 只属于扩散」：LlamaGen、Janus、Emu3 都在 logits 上做 CFG",
+   "「图像 token 数 = (分辨率/patch)²」：还要乘上 VAE 下采样；next-scale 要对所有尺度求和；视频的首帧单独算",
+   "「MoT 就是 MoE」：BAGEL 的 MoT 是把全部参数复制两份、按模态硬路由，没有可学习的 router",
+   "「理解与生成必然互相促进」：UniSandbox 和 2609.01607 的结果说明两者并不必然互相促进",
+   "「Qwen-Image/FLUX.2 是统一模型」：它们只把 VLM 当条件编码器，VLM 不产生图像 token",
+   "「QK-Norm 可有可无」：Chameleon 在多模态共享权重时发生 norm 增长导致发散，QK-Norm 是必要条件"
+  ],
+  "open_questions": [
+   "LlamaGen tokenizer 的 rFID：摘要写 0.94，正文表格另有 2.19，两者的测试分辨率条件还没对上",
+   "Show-o 的 GenEval 是 0.53 还是 0.68，取决于引用的是哪个版本",
+   "GPT Image 2 的发布日期和功能只见于二手资料；GPT 系列每张图的 token 数没有公开",
+   "Gemini 3 Pro Image 每张图 1120/2000 token 来自搜索摘要；Nano Banana 2 的发布日期未核实",
+   "Seedream 4.5/5.0、GLM-Image 没查到一手报告（WebSearch 配额已用完）",
+   "Qwen-Image-2.0 的参数量与 DiT patch 大小没有公开，2048² 的 token 数算不出来",
+   "FLUX.2 VAE 推断为 f8 c32，没有找到官方明文",
+   "Wan 论文里的「1M token」是作者讨论的极端长度，不是 81 帧 720p（后者按公式是 75,600）",
+   "Emu3.5 的 SFT 规模、HunyuanImage 3.0 用的 ViT 型号、ERNIE 5.0 tokenizer 的比特数，都要读全文才能确认",
+   "BAGEL GenEval 0.82 和 0.88 哪个是用了 LLM rewriter 的结果；MetaQuery 主结果用的 query 数"
+  ]
+ },
+ {
+  "key": "docs-grounding-agents",
+  "file": "/home/ljb/JavaZeroo.github.io/drafts/mm/survey/docs-grounding-agents.md",
+  "one_line": "模型的输出不再只是自然语言时（版面、框和点、GUI 动作、3D 位置、机器人动作），怎样把它们写成 token 序列，每种写法在精度、token 开销、计算和训练上各付出什么代价。",
+  "candidate_posts": [
+   {
+    "title": "坐标就是文本：VLM 输出框和点的六种写法与各自的代价",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "Pix2Seq 起源：检测改写成语言建模",
+     "专用 location token（Kosmos-2 每轴 32 bin、Florence-2 1000 bin、PaliGemma 1024 loc + 128 seg、Rex-Omni 0–999 特殊 token，一个框 4 token）",
+     "普通文本数字：Qwen 系、Gemini 的 [ymin,xmin,ymax,xmax] 0–1000、Molmo 的 0–100 百分比",
+     "Qwen 坐标系的来回：Qwen2.5-VL 用绝对像素，Qwen3-VL 改回 0–1000",
+     "多目标输出顺序（Molmo 自上而下、自左而右）；掩码的两条路：VQ-VAE 码字 vs [SEG] 接 SAM"
+    ],
+    "derivations": [
+     "量化误差 Δ=W/N，单轴最大误差 Δ/2",
+     "单框 token 开销：特殊 token 4 个 vs 文本逐位切分",
+     "smart_resize 映射：x = x_m·w/w'"
+    ],
+    "prerequisites": [
+     "tokenizer 与词表扩展",
+     "视觉 token 数公式（专栏编码器篇）"
+    ],
+    "key_sources": [
+     "Kosmos-2 arXiv 2306.14824",
+     "Florence-2 arXiv 2311.06242",
+     "PaliGemma arXiv 2407.07726",
+     "Pix2Seq arXiv 2109.10852",
+     "Molmo & PixMo arXiv 2409.17146",
+     "Rex-Omni arXiv 2510.12798",
+     "Qwen2.5-VL arXiv 2502.13923",
+     "Qwen3-VL arXiv 2511.21631",
+     "Gemini API image-understanding 文档"
+    ],
+    "source_quality": "充足：论文、官方代码、API 文档齐全；Kosmos-2、PaliGemma 单框 token 数和坐标顺序还要对原文",
+    "figures": null
+   },
+   {
+    "title": "文档解析的两条路：版面 + 区域识别的流水线，和整页一次输出",
+    "kind": "lineage",
+    "priority": 1,
+    "points": [
+     "Donut/Nougat → GOT-OCR2.0 → dots.ocr/olmOCR（整页输出）→ MinerU2.5/PaddleOCR-VL/GLM-OCR（两阶段）",
+     "版面输出格式：bbox、类别、旋转、阅读顺序；阅读顺序的两种建模（pointer network vs 直接生成）",
+     "OmniDocBench 的指标和各版本差异；v1.6 上 0.8–1.2B 专用模型（96.9–95.2）胜过 Gemini 3 Pro（92.91）",
+     "MinerU2.5-Pro 只改数据就涨分（<10M → 65.5M 样本）"
+    ],
+    "derivations": [
+     "整页原分辨率约 5K token vs 缩略图 1036²→1369 token + 区域 ≤2048 token；O(N²) 计算账",
+     "Overall = ((1−TextEdit)×100 + TEDS + CDM)/3"
+    ],
+    "prerequisites": [
+     "坐标输出篇",
+     "NaViT/原生分辨率（编码器篇）"
+    ],
+    "key_sources": [
+     "MinerU2.5 arXiv 2509.22186",
+     "PaddleOCR-VL arXiv 2510.14528",
+     "GLM-OCR arXiv 2603.10910",
+     "dots.ocr arXiv 2512.02498",
+     "GOT arXiv 2409.01704",
+     "OmniDocBench arXiv 2412.07626 + github README 榜单",
+     "MinerU2.5-Pro arXiv 2604.04771",
+     "PaddleOCR-VL-1.6 arXiv 2606.03264"
+    ],
+    "source_quality": "充足：论文、开源代码、官方榜单都有",
+    "figures": null
+   },
+   {
+    "title": "把文字渲染成图再读：视觉-文本压缩的账本与反方证据",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "DeepEncoder：SAM-base 80M 做 window attention → 16× 卷积压缩 → CLIP-L 300M 做 global attention",
+     "token 数：64/100/256/400；Gundam n×100+256；padding 下的 N_valid 公式",
+     "压缩比 = 文本 token / 视觉 token；Fox 曲线：<10× 约 97%，约 20× 约 60%",
+     "Glyph 3–4×（prefill 4.8×），Text or Pixels 约省一半",
+     "反方：Bad Autoencoding（mean pooling 和层次化编码器不输视觉，语言建模上连截断都没赢过）、VTCBench、vision token 容量 scaling law；DeepSeek-OCR 2 的 causal flow 重排"
+    ],
+    "derivations": [
+     "(H/16)(W/16)/16 的 token 账",
+     "N_valid = ⌈N·(1−(max−min)/max)⌉",
+     "KV 节省 = ρ × 每 token KV（引用站内显存账本）"
+    ],
+    "prerequisites": [
+     "文档解析篇",
+     "站内 serving cache / KV 账本",
+     "K3 第 6 篇、V4.1 第 7 篇的视觉 token 压缩"
+    ],
+    "key_sources": [
+     "DeepSeek-OCR arXiv 2510.18234",
+     "DeepSeek-OCR 2 arXiv 2601.20552",
+     "Glyph arXiv 2510.17800",
+     "Text or Pixels arXiv 2510.18279",
+     "Optical Context Compression Is Just (Bad) Autoencoding arXiv 2512.03643",
+     "VTCBench arXiv 2512.15649",
+     "Vision token scaling law arXiv 2602.02539"
+    ],
+    "source_quality": "充足；scaling law 论文只读了摘要",
+    "figures": null
+   },
+   {
+    "title": "GUI agent 的一步：截图怎么变 token、动作怎么变字符串、历史怎么截断",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "UI-TARS 的统一动作空间",
+     "坐标约定：Qwen2.5-VL/UI-TARS-1.5 绝对像素、Qwen3-VL/Gemini 1000 网格、Anthropic 缩到 XGA",
+     "截图 token 账：1080p 2691、4K 10549 或 1222（取决于 max_pixels）",
+     "历史截图的保留与摘要（UI-TARS-2 的 working/episodic memory）；GUI+CLI 混合动作"
+    ],
+    "derivations": [
+     "smart_resize 实算",
+     "T 步轨迹上下文 ≈ N·S + T·(thought+action)"
+    ],
+    "prerequisites": [
+     "坐标输出篇",
+     "站内 serving cache"
+    ],
+    "key_sources": [
+     "UI-TARS arXiv 2501.12326",
+     "UI-TARS README_coordinates.md",
+     "UI-TARS-2 arXiv 2509.02544",
+     "Qwen-UI-Agent arXiv 2607.28227",
+     "Anthropic computer use 文档",
+     "Gemini Computer Use 文档"
+    ],
+    "source_quality": "充足；UI-TARS 历史窗口 N 要查正文",
+    "figures": null
+   },
+   {
+    "title": "不写坐标也能指：把定位做成对视觉 token 的注意力选择",
+    "kind": "generic",
+    "priority": 2,
+    "points": [
+     "文本坐标的三个毛病（GUI-Actor 的归纳）",
+     "<ACTOR> 注意力头 + verifier；MolmoPoint 分层选择 patch → 子 patch",
+     "RULER token 与 Interleaved MRoPE",
+     "LISA/Sa2VA/SAM 3 Agent 的分工：LLM 负责找，分割模型负责描边"
+    ],
+    "derivations": [
+     "对 patch 的注意力选择目标（多正例交叉熵）",
+     "28 px patch 粒度与目标大小的对比"
+    ],
+    "prerequisites": [
+     "坐标输出篇",
+     "M-RoPE（站内 RoPE 笔记、编码器篇）"
+    ],
+    "key_sources": [
+     "GUI-Actor arXiv 2506.03143",
+     "MolmoPoint arXiv 2603.28069",
+     "RULER/I-MRoPE arXiv 2510.03230",
+     "LISA arXiv 2308.00692",
+     "Sa2VA arXiv 2501.04001",
+     "SAM 3 arXiv 2511.16719"
+    ],
+    "source_quality": "中等：GUI-Actor、MolmoPoint 有代码；RULER 只读了摘要",
+    "figures": null
+   },
+   {
+    "title": "GUI grounding 卡在高分辨率：从 ScreenSpot 的 2.01% 到 ScreenSpot-Pro 的 0.07%",
+    "kind": "generic",
+    "priority": 2,
+    "points": [
+     "目标面积占比的统计对比",
+     "token 上限下目标比一个 token 还小",
+     "三条解法：级联搜索/zoom-in（ScreenSeekeR 48.1）、RL 奖励塑形（IoU、GUI-G² 高斯奖励、GTA1）、无坐标注意力头",
+     "分数演进 0.8 → 18.9 → 38.1 → 44.6 → 60.8 → 81.5"
+    ],
+    "derivations": [
+     "4K 屏在 1280 token 上限下一个 token 覆盖约 82 px",
+     "点在框内的二值奖励 vs 高斯奖励；GRPO 组内全 0 时没有信号"
+    ],
+    "prerequisites": [
+     "GUI agent 单步篇",
+     "坐标输出篇"
+    ],
+    "key_sources": [
+     "ScreenSpot-Pro arXiv 2504.07981",
+     "SeeClick arXiv 2401.10935",
+     "GUI-G² arXiv 2507.15846",
+     "GTA1 arXiv 2507.05791",
+     "Visual-RFT arXiv 2503.01785",
+     "OpenCUA arXiv 2508.09123"
+    ],
+    "source_quality": "中等：GUI-G² 奖励公式和 GTA1 还要精读",
+    "figures": null
+   },
+   {
+    "title": "从轨迹 SFT 到多轮 RL：computer-use agent 的训练配方怎么演进",
+    "kind": "lineage",
+    "priority": 2,
+    "points": [
+     "SeeClick → OS-Atlas/UGround（grounding 数据）→ Aguvis（grounding 和 planning 分阶段训）",
+     "UI-TARS：感知数据、ActRe 反向标注 thought、反思轨迹 + DPO",
+     "UI-TARS-2：数据飞轮、Decoupled/Length-adaptive GAE、value pretraining、clip higher、异步 rollout、参数插值合并",
+     "OpenCUA/EvoCUA/Qwen-UI-Agent：开源数据、合成任务演化、>10K 并发环境；附 OSWorld 2.0 和评测失真"
+    ],
+    "derivations": [
+     "GAE 中 policy 与 critic 的 λ 解耦；长度自适应 λ",
+     "参数插值 θ = Σα_k θ_k"
+    ],
+    "prerequisites": [
+     "站内 PPO/GRPO 内容",
+     "K3 第 10 篇的 RL serving"
+    ],
+    "key_sources": [
+     "UI-TARS arXiv 2501.12326",
+     "UI-TARS-2 arXiv 2509.02544",
+     "OpenCUA arXiv 2508.09123",
+     "EvoCUA arXiv 2601.15876",
+     "Qwen-UI-Agent arXiv 2607.28227",
+     "OSWorld 2.0 arXiv 2606.29537",
+     "Mis-Score arXiv 2607.28367"
+    ],
+    "source_quality": "充足；UI-TARS-2 的公式要对原文抄写",
+    "figures": null
+   },
+   {
+    "title": "给 VLM 挂一个 flow matching 动作专家：注意力掩码、KV 复用与知识隔离",
+    "kind": "generic",
+    "priority": 2,
+    "points": [
+     "π0：PaliGemma 3B + 300M 动作专家（独立权重，只在注意力层交互）",
+     "三块注意力掩码；前缀 KV 只算一次，10 步积分只算后缀，共 73 ms",
+     "论文与 openpi 的符号约定不一致",
+     "π0.5 先离散预训练、再接 flow；Knowledge Insulation 的 stop-gradient；π0.7 的 RTC；GR00T 的 DiT 头",
+     "和 omni 的 Thinker–Talker、生成模型的 MoT 对照"
+    ],
+    "derivations": [
+     "flow matching 损失与 Euler 积分（按代码写法）",
+     "延迟账：50 Hz、H=50、推理延迟 d 与 RTC"
+    ],
+    "prerequisites": [
+     "动作 token 化篇",
+     "flow matching 基础（专栏生成篇）",
+     "站内 serving cache"
+    ],
+    "key_sources": [
+     "π0 arXiv 2410.24164",
+     "openpi src/openpi/models/pi0.py",
+     "π0.5 arXiv 2504.16054",
+     "Knowledge Insulation arXiv 2505.23705",
+     "π0.7 arXiv 2604.15483",
+     "GR00T N1 arXiv 2503.14734",
+     "Isaac-GR00T README（N1.7）"
+    ],
+    "source_quality": "充足：论文 + 官方代码；π0.7 只读了架构节",
+    "figures": null
+   },
+   {
+    "title": "动作怎么变 token：从 256 个分箱到 DCT + BPE",
+    "kind": "generic",
+    "priority": 2,
+    "points": [
+     "RT-2/OpenVLA：按 1%–99% 分位数分 256 bin，覆盖最少用的 token",
+     "高频控制下每个 token 的边际信息趋零",
+     "FAST：DCT 让能量集中到低频 → 量化 → 低频优先展平 → BPE（词表 1024）",
+     "1 秒 chunk 的 token 数：35→20、105→29、700→53；推理代价 750 ms vs 100 ms",
+     "与音频 codec token 类比"
+    ],
+    "derivations": [
+     "DCT 系数与量化",
+     "每臂约 30 token、与频率无关的解释"
+    ],
+    "prerequisites": [
+     "坐标输出篇（同属连续量离散化）",
+     "BPE"
+    ],
+    "key_sources": [
+     "RT-2 arXiv 2307.15818",
+     "OpenVLA arXiv 2406.09246",
+     "FAST arXiv 2501.09747",
+     "FASTer arXiv 2512.04952"
+    ],
+    "source_quality": "充足",
+    "figures": null
+   },
+   {
+    "title": "OCR 为什么能一步解码多个 token：MTP、区域并行与单元测试奖励",
+    "kind": "generic",
+    "priority": 2,
+    "points": [
+     "OCR 输出条件熵低，投机/多 token 解码的接受率高",
+     "GLM-OCR 的 MTP（平均 5.2 token/步）；Youtu-Parsing 的 token 并行和 query 并行；PTP 1.6–2.2×",
+     "Unlimited OCR 的 R-SWA 让显存恒定",
+     "olmOCR 2 用单元测试作 RL 奖励"
+    ],
+    "derivations": [
+     "加速比 ≈ 期望接受长度 /(1+开销)（引用站内投机解码笔记）"
+    ],
+    "prerequisites": [
+     "站内投机解码笔记",
+     "文档解析篇"
+    ],
+    "key_sources": [
+     "GLM-OCR arXiv 2603.10910",
+     "Youtu-Parsing arXiv 2601.20430",
+     "PTP arXiv 2603.15206",
+     "Unlimited OCR arXiv 2606.23050",
+     "olmOCR 2 arXiv 2510.19817"
+    ],
+    "source_quality": "中等：GLM-OCR、Youtu-Parsing 的实验设置要精读",
+    "figures": null
+   },
+   {
+    "title": "动手：把 Qwen2.5-VL / Qwen3-VL 的框画回原图，算清每一步的 token",
+    "kind": "hands-on",
+    "priority": 2,
+    "points": [
+     "跑 smart_resize，看不同 max_pixels 下的 token 数",
+     "分别解析绝对坐标和归一化坐标并画框",
+     "实测一个框占几个 token",
+     "Gemini 的 y 在前格式怎么转换"
+    ],
+    "derivations": [
+     "D1、D2 的代码版"
+    ],
+    "prerequisites": [
+     "坐标输出篇"
+    ],
+    "key_sources": [
+     "UI-TARS README_coordinates.md",
+     "HF Qwen2.5-VL processor",
+     "Qwen3-VL github"
+    ],
+    "source_quality": "充足",
+    "figures": null
+   },
+   {
+    "title": "VLM 的空间推理怎么补：合成 3D 问答、接几何编码器、还是直接输出 3D 框",
+    "kind": "generic",
+    "priority": 3,
+    "points": [
+     "SpatialVLM 的数据管线（分割 + 单目深度）",
+     "VSI-Bench 任务构成，Cambrian-S",
+     "Spatial-MLLM/VLM-3R 的 VGGT 双编码器",
+     "Qwen3-VL 的 9-DoF 3D 框；SenseNova-SI 的数据 scaling",
+     "评测反思：NoSense 拿到 95%，ReVSI"
+    ],
+    "derivations": [
+     "针孔反投影 X=(u−c_x)Z/f_x",
+     "9-DoF 框的参数化"
+    ],
+    "prerequisites": [
+     "坐标输出篇"
+    ],
+    "key_sources": [
+     "SpatialVLM arXiv 2401.12168",
+     "VSI-Bench arXiv 2412.14171",
+     "Cambrian-S arXiv 2511.04670",
+     "反驳 arXiv 2511.16655",
+     "Spatial-MLLM arXiv 2505.23747",
+     "VLM-3R arXiv 2505.20279",
+     "SenseNova-SI arXiv 2511.13719",
+     "ReVSI arXiv 2604.24300"
+    ],
+    "source_quality": "中等：路线多，结论不稳定",
+    "figures": null
+   },
+   {
+    "title": "computer-use 基准该怎么读：OSWorld、AndroidWorld、ScreenSpot 各考什么，分数为什么会失真",
+    "kind": "generic",
+    "priority": 3,
+    "points": [
+     "单步 grounding 与在线任务的区别",
+     "OSWorld 人类成功率 72.36%；OSWorld-Verified；OSWorld 2.0（108 任务，最好二值成功率 20.6%）",
+     "评测器误判 15.3%",
+     "聚合站榜单为什么不能引用"
+    ],
+    "derivations": [],
+    "prerequisites": [
+     "GUI agent 单步篇"
+    ],
+    "key_sources": [
+     "OSWorld arXiv 2404.07972",
+     "OSWorld 2.0 arXiv 2606.29537",
+     "Mis-Score arXiv 2607.28367",
+     "AndroidWorld arXiv 2405.14573"
+    ],
+    "source_quality": "中等：官方榜单是动态加载的，没抓到具体条目；可以并入训练配方篇",
+    "figures": null
+   }
+  ],
+  "scope_judgments": [
+   "VLA 进本专栏，但只写 2 篇「边界篇」（动作 token 化、flow matching 动作专家）。理由：这两块讲的是「新输出模态怎么接到 LLM 主干上」，和坐标 token、音频 codec、omni 的 Talker 是同一类问题，LLM 开发者能直接迁移。机器人硬件、遥操作采数据、sim2real、全身控制、真机 RL（π*0.6 RECAP 只提一句）、World Action Model 的细节不写，那些是机器人领域知识，脱离本专栏读者",
+   "空间推理与 3D 只写 1 篇，优先级 3。理由：方法路线多、评测有效性还在争论（NoSense、ReVSI）。VGGT、Depth Anything 这些 3D 视觉模型只当「接进 VLM 的编码器」提一下，不讲 3D 重建本身",
+   "SAM 系列只讲它和 VLM 的接口（[SEG] token、SAM 3 Agent），mask decoder 和视频 memory 的内部结构不展开，那是分割领域",
+   "DeepSeek-OCR 不另开模型连载，作为「视觉-文本压缩」通用篇的主案例，并且必须和反方证据同篇写，符合知识类专栏「讲通用机制」的边界",
+   "商用 computer use（Claude、Gemini、OpenAI）只写 API 契约（截图缩放、坐标网格），内部没公开所以不写；聚合站榜单数字一律不引用",
+   "smart_resize 的 token 数公式和 M-RoPE 归专栏编码器子领域，本子领域的文章只引用并实算，避免几篇重复推导",
+   "benchmark 解读（OSWorld 等）可以并入训练配方篇的末节，不一定单独成篇"
+  ],
+  "overlaps_existing": [
+   "K3 第 6 篇 MoonViT-V2（3584² → 16384 token）：截图和文档页 token 账的对照例子，引用不重写",
+   "K3 第 7、8 篇「动态上下文并行切大图」「ViT 计算塞进流水线气泡」：讲高分辨率文档和 4K 截图的训练成本时链接",
+   "DeepSeek-V4.1 第 7 篇 DeepSeek-ViT（3×3 pixel-unshuffle、1344² → 1024 token）：和 DeepEncoder 的 16× 卷积压缩、MinerU2.5 的 2×2 合并放进同一张表比，只引用",
+   "DeepSeek-V4.1 第 8 篇 EPD 分离部署：讲 OCR 批量吞吐和 serving 时链接",
+   "llm 专栏调研笔记「投机解码」：OCR 的 MTP 和并行解码加速比直接引用",
+   "llm 专栏 RoPE 笔记：Interleaved MRoPE、M-RoPE 的宽高频率分配引用",
+   "llm 专栏「显存账本」「serving cache」：GUI 轨迹的 KV 预算、π0 前缀 KV 复用、视觉-文本压缩的 KV 节省都引用",
+   "llm 专栏「PD 分离」：文档解析批量服务时引用",
+   "本专栏编码器 / 图像 token 化子领域：smart_resize、28 px/token、NaViT 原生分辨率、2D/M-RoPE 归那边讲，这里只引用",
+   "本专栏生成 / omni 子领域：flow matching 基础、Thinker–Talker、MoT 结构归那边讲，VLA 篇只做对照"
+  ],
+  "newest_2025_2026": [
+   "2025-09-25 OmniDocBench v1.5 改了 Overall 公式；2026-04-10 v1.6 加 296 页难样本并改用 MGAM 匹配；2026-04-30 v1.7（github opendatalab/OmniDocBench）",
+   "2025-10-21 DeepSeek-OCR（2510.18234），压缩比 <10× 时 OCR 约 97%；2026-01-28 DeepSeek-OCR 2（2601.20552）用 Qwen2-0.5B 作编码器，按语义重排视觉 token",
+   "2025-10 Glyph（2510.17800）3–4× 视觉-文本压缩；2025-12 反方《Optical Context Compression Is Just (Bad) Autoencoding》（2512.03643）和 VTCBench（2512.15649）",
+   "2025-09 MinerU2.5 → 2026-04 MinerU2.5-Pro（2604.04771，只改数据）；PaddleOCR-VL 2025-10 → 1.5（2601.21957）→ 1.6（2606.03264，v1.6 96.34）；TeleOCR（2608.12898）在 v1.6 拿 96.91",
+   "2026-03 GLM-OCR（2603.10910）用 MTP；Youtu-Parsing（2601.20430）用 token/query 并行；2026-06 Unlimited OCR（2606.23050）的 R-SWA 让解码显存恒定",
+   "2025-11 Qwen3-VL 技术报告（2511.21631）把坐标改回 0–1000，新增 9-DoF 3D 框",
+   "2025-11 SAM 3（2511.16719）的概念分割和 SAM 3 Agent；2026-01 Molmo2（2601.10611）做视频 pointing/tracking；2026-03 MolmoPoint（2603.28069）用 grounding token 代替文本坐标",
+   "2025-09 UI-TARS-2（2509.02544）：多轮 PPO，OSWorld 47.5；2026-01 EvoCUA（2601.15876）OSWorld 56.7；2026-07 Qwen-UI-Agent（2607.28227）OSWorld-Verified 79.5、ScreenSpot-Pro 81.5",
+   "2026-06/07 OSWorld 2.0（2606.29537）：108 个长时程任务，最好二值成功率 20.6%；2026-07 评测失真审计（2607.28367）发现 15.3% 的失败判定有误",
+   "2025-11 Cambrian-S（2511.04670）与反驳（2511.16655）；2026-04 ReVSI（2604.24300）重建空间评测",
+   "2025-11 π*0.6 RECAP（2511.14759）；2026-04-16 π0.7（2604.15483）：Gemma3 4B + 860M flow 专家，用 KI 和 RTC；GR00T N1.7 改用 Cosmos-Reason2-2B（Qwen3-VL 架构），加 20K 小时人类视频，用相对 EEF 动作",
+   "2026-06 World Action Models 综述（2606.20781）：用视频生成模型作 VLA 主干的新支线"
+  ],
+  "misconceptions": [
+   "「Qwen 系 grounding 一直用 0–1000 归一化」：Qwen2.5-VL 改用 resize 后输入图上的绝对像素，Qwen3-VL 又改回 0–1000",
+   "「绝对坐标 = 原图像素」：Qwen2.5-VL/UI-TARS-1.5 的坐标在 smart_resize 后的图上，要乘 w/w' 映射回原图；改了 max_pixels，系数就变",
+   "「Gemini 的框是 [x1,y1,x2,y2]」：实际是 [ymin,xmin,ymax,xmax]、0–1000，y 在前",
+   "「DeepSeek-OCR 证明视觉 token 存文本更高效」：它测的只是 600–1300 token 英文页的 OCR 重建；同等压缩比下文本侧压缩器不输视觉，长上下文理解也不行",
+   "「通用大 VLM 做文档解析最好」：OmniDocBench v1.6 上 0.8–1.2B 专用模型明显高于 Gemini 3 Pro、Qwen3-VL-235B、GPT-5.2",
+   "「OmniDocBench 分数跨版本可比」：v1.0/1.5/1.6/1.7 的公式和样本都变过；同一个 MinerU2.5，v1.5 是 90.67，v1.6 是 93.04",
+   "「端到端 = 一个模型一次出整页」：PaddleOCR-VL、GLM-OCR 都外挂了检测式版面模型",
+   "「GUI grounding 就是目标检测」：ScreenSpot-Pro 的目标平均只占 0.07% 面积，多是图标；在线任务失败多半出在规划和验证",
+   "「分辨率越高越好」：截图 token 随面积线性增长，历史截图一叠上下文就爆；压到 1280 token 时，4K 屏上一个 token 覆盖约 82 px，比典型目标还大",
+   "「OSWorld 已超过人类，computer use 解决了」：OSWorld 2.0 最好的设置二值成功率只有 20.6%；聚合站的 80%+ 数字没有一手出处",
+   "「VLA = VLM 直接输出动作 token」：只有 RT-2/OpenVLA 是这样；π0 系和 GR00T 用连续 flow/DiT 动作头，离散 FAST token 只拿来训 backbone",
+   "「π0 论文公式和 openpi 代码一致」：论文里 τ=0 是噪声、从 0 积到 1，正文写 u=ε−A，方向和符号对不上；代码里 t=1 是噪声、dt=−0.1",
+   "「空间推理榜单分数高 = 空间理解强」：不做时序、不做空间推理的 bag-of-words 基线在 VSI-SUPER Recall 上就能拿到 95%；把视频重复播放后，Cambrian-S 的计数直接掉到 0%"
+  ],
+  "open_questions": [
+   "Mistral OCR 3/4 的发布时间、指标、是否开权重（搜索配额用尽，未查到）",
+   "OSWorld-Verified 官方榜首和 OSWorld 1.0 的任务数（官方页是动态加载的，没抓到）",
+   "Kosmos-2 一个框用几个 token、PaliGemma 的 loc token 坐标顺序、Pix2Seq 的 bin 数、Shikra 小数保留几位",
+   "Qwen-VL/Qwen2-VL/InternVL 的坐标格式本次没逐篇核原文",
+   "UI-TARS 历史截图保留几张（N）；UI-TARS-2 底座的正式名称",
+   "DeepSeek-OCR 2 对比表里 PaddleOCR-VL 是 92.86，自家论文是 92.56，两者不一致",
+   "GLM-OCR 的 5.2 token/步和 v1.5 94.62 来自二手转述",
+   "GUI-G² 的奖励公式、UI-TARS-2 长度自适应 λ 的具体形式要对原文",
+   "GR00T N1.6 的发布时间说法冲突（CoRL 2025 vs CES 2026），N1.7 日期未查到",
+   "π0 后续 arXiv 版本有没有修正符号问题",
+   "LightOnOCR、Qianfan-OCR、OvisOCR2、AgenticOCR、RoboBrain 2.5、FASTer 只看了标题或摘要"
+  ]
+ },
+ {
+  "key": "mm-systems",
+  "file": "/home/ljb/JavaZeroo.github.io/drafts/mm/survey/mm-systems.md",
+  "one_line": "多模态模型在训练和服务时贵在哪、在等什么：一张图的 FLOPs/KV/传输账，编码器该用什么并行、放在哪，样本间计算量不均怎么均衡，vLLM/SGLang 怎么调度和缓存图像，EPD 分离和 omni 多阶段服务什么时候值得。",
+  "candidate_posts": [
+   {
+    "title": "一张图的成本账：从像素到 ViT FLOPs、KV 与传输字节",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "smart_resize 的取整与夹紧，Qwen3-VL 单图 64–16384 token（相差 256 倍）",
+     "ViT 线性项与 N² 注意力项；高分辨率下 ViT 计算超过 8B LLM 的 prefill（我的计算：4K 图占 55%）",
+     "KV 每 token：Qwen3-VL-8B 144 KiB、235B 188 KiB、Qwen3.5 混合注意力 30 KiB",
+     "EPD 里要传的 embedding：Qwen3-VL 含 3 层 DeepStack 每 token 32 KiB，Qwen3.5 去掉 DeepStack 后 8 KiB",
+     "Qwen2.5-VL 窗口注意力把 N² 项压到 4 层"
+    ],
+    "derivations": [
+     "N_tok = (H'/p)(W'/p)·ceil(T/t_p)/m²",
+     "F_ViT = 2P_ViT·N_patch + 4L_v·d_v·Σ n_f²；F_LLM ≈ 2P_active·N_tok + 注意力项",
+     "KV/token = 2·L_full·n_kv·d_h·b；E→P/P→D 字节比 = d(1+n_ds)/(2L n_kv d_h)"
+    ],
+    "prerequisites": [
+     "站内显存账本",
+     "roofline（llm-perf refs）"
+    ],
+    "key_sources": [
+     "HF config Qwen/Qwen3-VL-8B-Instruct、Qwen3-VL-235B-A22B、Qwen3.5-397B-A17B、Qwen2.5-VL-7B",
+     "vLLM vllm/model_executor/models/qwen3_vl.py（cu_seqlens 按帧、DeepStack 拼接）",
+     "ModServe arXiv 2502.00937 Table 1、§3.1"
+    ],
+    "source_quality": "充足；数字为按 config 自算，正文需附脚本",
+    "figures": [
+     "单图成本随分辨率的堆叠柱（可交互：分辨率、LLM 规模）",
+     "EPD 每一跳的字节"
+    ]
+   },
+   {
+    "title": "编码器在训练中放哪：stage 0、复制到每张卡、独立 GPU 组三种布局各在等什么",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "LLM 布局套给编码器的三种失配：TP 通信、CP 无用、PP 锁在 stage 0",
+     "路线 A 复制到每卡单独 DP：Seed1.5-VL ZeRO-DP、K2.5 DEP、LongCat MDP、Megatron colocated",
+     "路线 B 独立 GPU 组：DistTrain、Megatron non-colocated、FlowTrain、Mosaic",
+     "路线 C 填气泡：Optimus（48% 空闲）、K3（只引用）、BigMac O(1) 激活、HyperParallel-Mpipe",
+     "路线 D 模态感知流水线：DIP、Cornstarch"
+    ],
+    "derivations": [
+     "TP 通信/计算比 = (TP−1)·b·F/(6·d·BW)，d=1152 时 TP=8 约 4.5（我的推导）",
+     "DistTrain T_warmup + T_steady 与凸资源分配",
+     "编码器激活显存 O(M/P) vs O(P) vs O(1)",
+     "气泡容量 ≥ 编码器时间的条件（引用站内 (P−1)/(mV)）"
+    ],
+    "prerequisites": [
+     "站内并行总览、1F1B、DP/ZeRO、显存账本",
+     "K3 第 8 篇"
+    ],
+    "key_sources": [
+     "DistTrain arXiv 2408.04275 §4",
+     "Optimus arXiv 2408.03505 Table 1",
+     "Heterogeneous Parallelism for MLLM Training arXiv 2605.27678",
+     "BigMac arXiv 2605.25451 §3.1",
+     "Seed1.5-VL arXiv 2505.07062 §5.1",
+     "Kimi K2.5 arXiv 2602.02276 §4.5.1",
+     "LongCat-Flash-Omni arXiv 2511.00279 §5"
+    ],
+    "source_quality": "充足；Megatron MIMO 代码路径未核实",
+    "figures": [
+     "三种布局的时间线对比，标出谁在等谁",
+     "复用 K3 的 PpTimeline 叠加 BigMac 3-unit 激活驻留"
+    ]
+   },
+   {
+    "title": "多模态数据让每个 micro-batch 的计算量都不同：LPT 均衡、组内重排与 packing",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "DP rank 间：Seed1.5-VL 按 FLOPs 降序贪心、128–256 卡分组；DistTrain Alg.1；OrchMLLM",
+     "micro-batch 间：DistTrain Alg.2（最小的 p−1 个放最后）、Entrain",
+     "按网络拓扑分组重排：MegaScale-Omni",
+     "packing 与 loss 归一化的前提",
+     "长视频两阶段 SP：LongVILA MM-SP"
+    ],
+    "derivations": [
+     "代价模型 c = αN + βN²",
+     "LPT 最坏界 (4/3 − 1/(3m))·OPT",
+     "组大小 vs 重分发流量的权衡"
+    ],
+    "prerequisites": [
+     "P1 成本账",
+     "站内 DP/ZeRO"
+    ],
+    "key_sources": [
+     "Seed1.5-VL arXiv 2505.07062 §5.1.2",
+     "DistTrain arXiv 2408.04275 §5.2–5.3",
+     "OrchMLLM arXiv 2503.23830",
+     "MegaScale-Omni arXiv 2605.08962 §5",
+     "LongVILA arXiv 2408.10188 §4.2",
+     "Entrain arXiv 2605.27918"
+    ],
+    "source_quality": "充足；loss 归一化部分需读 Megatron/XTuner 代码核对",
+    "figures": [
+     "LPT 均衡动画：贪心 vs 随机分配的最慢卡"
+    ]
+   },
+   {
+    "title": "vLLM 里一张图走过的路：processor、哈希、encoder 预算与 chunked prefill",
+    "kind": "hands-on",
+    "priority": 1,
+    "points": [
+     "BaseMultiModalProcessor 展开 placeholder；processor 缓存 lru/shm，默认 4 GB × 进程数",
+     "blake3 分帧哈希；EncoderCacheManager 以 mm_hash 为键跨请求复用",
+     "_try_schedule_encoder_inputs：编码器输入整项调度，放不下就把 token 截在图之前",
+     "因果 LLM 可把 placeholder 切进多个 chunk；prefix-LM（Gemma 4）与 TPU 必须整图",
+     "encoder DP（+10%/+40%）、ViT CUDA Graph 预算装箱、GPU 端 uint8 融合归一化"
+    ],
+    "derivations": [
+     "encoder 计算预算 = max(max_num_encoder_input_tokens, 单项最大 token 数)，cache 大小同理",
+     "PCIe 2 B/elem → 1 B/elem"
+    ],
+    "prerequisites": [
+     "站内 serving cache 篇"
+    ],
+    "key_sources": [
+     "vLLM 源码 commit 0154979：vllm/v1/core/sched/scheduler.py、encoder_cache_manager.py、multimodal/hasher.py、config/multimodal.py、engine/arg_utils.py",
+     "docs/design/mm_processing.md、cuda_graphs_multimodal.md",
+     "vLLM PR #15837、#22711、#35963"
+    ],
+    "source_quality": "充足（源码在手）",
+    "figures": [
+     "请求链路图：API server → scheduler（两个预算）→ worker（ViT、encoder cache、LLM chunk）",
+     "chunked prefill 切图示意与 prefix-LM 例外"
+    ]
+   },
+   {
+    "title": "多模态前缀缓存：所有图像 token 的 id 都一样，怎么区分两张图",
+    "kind": "generic",
+    "priority": 2,
+    "points": [
+     "vLLM：块哈希的 extra key (mm, mm_hash, 块内偏移)",
+     "SGLang：placeholder id 改写为 1_000_000 + hash mod 2^30，radix 树直接区分",
+     "两级缓存：encoder cache 与 KV 前缀缓存的命中条件不同",
+     "KV 位置相关；MPIC / Kamera 做位置无关复用"
+    ],
+    "derivations": [
+     "pad_value 的碰撞概率（2^30 空间的生日界）",
+     "为什么偏移必须进键"
+    ],
+    "prerequisites": [
+     "站内 serving cache 篇",
+     "P4（vLLM 链路）"
+    ],
+    "key_sources": [
+     "vLLM vllm/v1/core/kv_cache_utils.py::_gen_mm_extra_hash_keys",
+     "SGLang python/sglang/srt/managers/schedule_batch.py::_compute_pad_value",
+     "MPIC arXiv 2502.01960",
+     "Kamera arXiv 2606.23581"
+    ],
+    "source_quality": "源码充足；位置无关缓存两篇只读了摘要",
+    "figures": [
+     "两种键设计对比，以及同一张图换位置时哪一级还能命中"
+    ]
+   },
+   {
+    "title": "EPD 分离：把编码器从 prefill 里拿出来，多花几张卡换什么",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "colocate 的队头阻塞与显存挤占",
+     "E→P 传 embedding、P→D 传 KV，Qwen3-VL-8B 一张 1024² 图 32 MiB vs 144 MiB",
+     "vLLM ECConnector（0.11.1）、SGLang --encoder-only 一请求多图分给多编码器、InternVL3.5 DvD",
+     "实测：vLLM 多图 6→12 QPS 但单图 23→24；SGLang 2E1P TTFT 6–8× 但多用 50% 卡",
+     "不分离的替代：RServe 重叠、UnifiedServe 逻辑解耦物理共享；EAServe 指出编码池闲置"
+    ],
+    "derivations": [
+     "E→P/P→D 字节比",
+     "三池吞吐匹配 λ ≤ min(μ_E k_E, μ_P k_P, μ_D k_D)"
+    ],
+    "prerequisites": [
+     "llm-perf refs 的 PD 分离摘录",
+     "P1 成本账"
+    ],
+    "key_sources": [
+     "EPD Disaggregation arXiv 2501.05460（ICML'25）",
+     "vLLM blog 2025-12-15 与 docs/features/disagg_encoder.md",
+     "LMSYS blog 2026-01-12",
+     "ModServe arXiv 2502.00937",
+     "InternVL3.5 arXiv 2508.18265 §2.5",
+     "EAServe arXiv 2609.31551",
+     "RServe arXiv 2509.24381"
+    ],
+    "source_quality": "充足；InternVL3.5 DvD 加速表未拿到",
+    "figures": [
+     "EPD 拓扑与每跳字节"
+    ]
+   },
+   {
+    "title": "omni 模型怎么服务：Thinker、Talker、Code2Wav 三段流水线与首包延迟账",
+    "kind": "generic",
+    "priority": 1,
+    "points": [
+     "三段的数据依赖：Thinker 隐藏状态逐步流向 Talker，codec token 流向声码器",
+     "每段独立引擎、独立 batching；vLLM-Omni 的 stage 抽象与 connector（5.49 ms / 0.53 ms）",
+     "Qwen3-Omni 首包 234/547 ms 的五段分解；并发上去后 Thinker TTFT 先变长",
+     "RTF<1 的条件：12.5 Hz 时每个 code 生成要在 80 ms 内",
+     "Qwen3.5-Omni 混合注意力 Thinker/Talker；M*、Cornfigurator 的部署规划"
+    ],
+    "derivations": [
+     "T_first = T_pre + T_Thinker TTFT + T_Talker TTFT + k·T_MTP + T_codec",
+     "RTF = T_gen / T_audio"
+    ],
+    "prerequisites": [
+     "llm-perf refs 投机解码（MTP）",
+     "P6 EPD"
+    ],
+    "key_sources": [
+     "Qwen3-Omni arXiv 2509.17765 Table 2",
+     "Qwen3.5-Omni arXiv 2604.15804 Table 1/2",
+     "vLLM-Omni arXiv 2602.02204 §3–4",
+     "M* arXiv 2606.12688",
+     "Cornfigurator arXiv 2512.14098"
+    ],
+    "source_quality": "充足；vllm-omni stage YAML 未取到",
+    "figures": [
+     "首包延迟瀑布图（并发 1/4/6）"
+    ]
+   },
+   {
+    "title": "视觉 token 剪枝在 serving 里的真实收益：为什么 placeholder 数必须先定",
+    "kind": "generic",
+    "priority": 2,
+    "points": [
+     "三个剪枝位置各自和 FlashAttention、KV 预分配、M-RoPE、前缀缓存的冲突",
+     "FLOPs ≠ 延迟：SparseVLM FLOPs +2.8%、延迟 +26.8%",
+     "vLLM 合入的是定额视频剪枝 EVS / VidCom2，保留数在 processor 阶段算定",
+     "图像剪枝 PR #38888（TTFT −8/−13/−17%）未合入",
+     "训练出来的压缩：InternVL3.5 ViR 减半 token"
+    ],
+    "derivations": [
+     "TTFT 降幅上界 ≈ 剪枝比例 × 视觉 token 占比 × 相关计算占比"
+    ],
+    "prerequisites": [
+     "P1",
+     "P4"
+    ],
+    "key_sources": [
+     "Token Pruning in MLLMs arXiv 2502.11501 Table 1/7",
+     "EVS arXiv 2510.14624",
+     "vLLM vllm/multimodal/video_prune/evs.py、vidcom2.py",
+     "vLLM PR #38888"
+    ],
+    "source_quality": "中等：EVS 正文细节未读",
+    "figures": [
+     "剪枝位置 × 引擎约束兼容矩阵"
+    ]
+   },
+   {
+    "title": "数据管线：解码、resize、归一化怎么不拖住 GPU",
+    "kind": "generic",
+    "priority": 2,
+    "points": [
+     "训练：DistTrain 解耦 CPU 预处理（每样本约 120 MB，秒级→毫秒级）、MegaScale-Data、Seed1.5-VL 的 PP 感知加载",
+     "推理：processor 缓存、API server 横向扩展、每 server 8 个媒体线程",
+     "uint8 直接上 GPU 做融合仿射",
+     "GPU 视频解码：FlashCodec GOP 并行 2.8–4.4×；vLLM 四种解码后端"
+    ],
+    "derivations": [
+     "每样本字节账",
+     "GOP 并行加速比上限"
+    ],
+    "prerequisites": [
+     "P1"
+    ],
+    "key_sources": [
+     "DistTrain arXiv 2408.04275 §5.1",
+     "Seed1.5-VL arXiv 2505.07062 §5.1.3",
+     "MegaScale-Data arXiv 2504.09844（EuroSys'26）",
+     "FlashCodec/UnifiedServe arXiv 2512.17574",
+     "vLLM docs/design/mm_processing.md、vllm/multimodal/video_decoders/"
+    ],
+    "source_quality": "中等：CPU 预处理吞吐的数字少，Trident、Lakestream 未读",
+    "figures": [
+     "训练与推理两条预处理流水线的位置对比"
+    ]
+   },
+   {
+    "title": "视觉编码器能不能量化：FP8 checkpoint 为什么不动 ViT",
+    "kind": "generic",
+    "priority": 3,
+    "points": [
+     "Qwen3-VL-235B FP8 的 ignored_layers 包含整段 ViT、merger、patch embed",
+     "vLLM FP8 ViT attention：cuDNN、动态 16 项 amax 缓冲 vs 校准后静态 scale（×1.5 余量），收益在 QHD/4K",
+     "文献分歧：MBQ（视觉 token 不敏感）、2601.15287（ViT 与 LLM 同等重要）、2601.09555（MXFP 下 LM 主导）、RegCache（ViT 激活离群值）"
+    ],
+    "derivations": [
+     "由 P1 的 FLOPs 账推出：只有高分辨率下量化 ViT 才值得"
+    ],
+    "prerequisites": [
+     "llm-perf refs quantization.md",
+     "P1"
+    ],
+    "key_sources": [
+     "HF Qwen/Qwen3-VL-235B-A22B-Instruct-FP8 config.json",
+     "vLLM docs/features/quantization/fp8_vit_attn.md",
+     "MBQ arXiv 2412.19509",
+     "arXiv 2601.15287",
+     "arXiv 2601.09555",
+     "RegCache arXiv 2510.04547"
+    ],
+    "source_quality": "中等：几篇只读了摘要",
+    "figures": [
+     "ViT / LLM 各自量化后的精度与延迟对照"
+    ]
+   },
+   {
+    "title": "多模态训练系统 2024–2026：从拆开、塞进气泡到嵌套流水线",
+    "kind": "lineage",
+    "priority": 2,
+    "points": [
+     "两个轴：编码器放哪、怎么均衡",
+     "DistTrain → Optimus → Cornstarch / DIP / OrchMLLM → K2.5 DEP / Seed1.5-VL / LongCat MDP → Megatron 异构并行 / BigMac / MegaScale-Omni / Entrain / FlowTrain",
+     "每个工作写清改了什么、解决哪种等待"
+    ],
+    "derivations": [
+     "无新推导，引用 P2、P3"
+    ],
+    "prerequisites": [
+     "P2",
+     "P3"
+    ],
+    "key_sources": [
+     "见 P2、P3 的出处",
+     "MegaScale-Omni arXiv 2605.08962",
+     "FlowTrain arXiv 2606.23087",
+     "Maestro arXiv 2605.10501"
+    ],
+    "source_quality": "充足；需按 post-style overview 规范写",
+    "figures": [
+     "二维谱系图（放置方式 × 均衡方式）"
+    ]
+   }
+  ],
+  "scope_judgments": [
+   "K3 的 ViT 填气泡、动态 CP 与 V4.1 的 EPD 具体做法属于模型连载，本专栏只写通用机制并链接",
+   "视觉 token 剪枝算法本身（FastV、SparseVLM、VisionZip 的打分方法）归「视觉 token 压缩」子领域；本子领域只写 serving 约束与实测收益",
+   "音频 codec / 多码本 tokenizer 的结构归语音子领域；这里只用帧率、码本数做延迟账",
+   "VLM 的 RL rollout 系统（verl 多模态）归后训练子领域，本子领域最多一段带过",
+   "扩散生成侧（DiT、BAGEL、Wan）的服务只在 vLLM-Omni / M* 的 stage 抽象里出现，生成模型本身的系统优化不进本专栏这一块",
+   "能耗类工作（Modality Inflation、Grace Hopper 能耗分析）只作脚注",
+   "通用 PD 分离、前缀缓存、量化算法已在 llm 专栏，只写多模态带来的新约束",
+   "谱系文章（P11）可选，需按 post-style 的 overview 规范写，避免写成速览"
+  ],
+  "overlaps_existing": [
+   "K3 第 8 篇「视觉编码器：塞进气泡里」与第 7 篇「视觉编码器的两件事」（/2026/09/05/kimi-k3-08-parallel-moonep/、/2026/09/05/kimi-k3-07-systems/）：ViT 填 1F1B 头尾气泡、动态 CP 切大图，只引用；可复用 PpTimeline 组件的「ViT 填气泡」视图",
+   "V4.1 第 7 篇（DeepSeek-ViT、分模态 bias/bias_vl）与第 8 篇（EPD 分离部署）：只链接",
+   "llm 专栏 1F1B 篇（/2026/09/05/llm-pipeline-1f1b/）的气泡份额 (P−1)/(mV)：推「气泡够不够放编码器」时直接引用",
+   "llm 专栏 DP/ZeRO 篇（/2026/09/05/llm-dp-zero/）：编码器用 ZeRO-DP/HSDP 时引用",
+   "llm 专栏显存账本（/2026/09/05/llm-memory-ledger/）：BigMac 编码器激活 O(1) 的对比基线",
+   "llm 专栏 serving cache 篇（/2026/09/05/llm-serving-cache/）的按块哈希前缀缓存：多模态 extra key 在它之上扩展",
+   "llm 专栏并行总览（/2026/09/05/llm-parallel-overview/）",
+   "drafts/llm-perf/refs/partial-pd-disaggregation.md（Splitwise/DistServe/Mooncake）：EPD 篇的 PD 背景",
+   "drafts/llm-perf/refs/quantization.md、partial-speculative-decoding.md（MTP）：ViT 量化与 Talker MTP 的背景"
+  ],
+  "newest_2025_2026": [
+   "2025-08 VeOmni（2508.02317）全模态训练 recipe；InternVL3.5（2508.18265）DvD 视觉/语言分开部署 + ViR",
+   "2025-09-22 Qwen3-Omni（2509.17765）Table 2 首包延迟分解 234/547 ms；2025-09-29 RServe（2509.24381）编码与 prefill 重叠",
+   "2025-10 EVS（2510.14624）进入 vLLM video_pruning_rate；xLLM（2510.14686）EPD",
+   "2025-11 vLLM 原生 EPD（ECConnector，0.11.1）合入，2025-12-15 博客；LongCat-Flash-Omni（2511.00279）MDP；Qwen3-VL 报告（2511.21631）",
+   "2025-12 SGLang EPD（PR #12263，LMSYS 博客 2026-01-12）；Cornfigurator（2512.14098）；FlashCodec/UnifiedServe（2512.17574）",
+   "2026-02 vLLM-Omni 论文（2602.02204，Qwen3-Omni JCT −91.4%）；Kimi K2.5 DEP（2602.02276）",
+   "2026-03 DIP v2（ASPLOS'26）、DFLOP（SIGMOD'26）、TCM-Serve；2026-04 Qwen3.5-Omni（2604.15804）",
+   "2026-05 MegaScale-Omni（2605.08962）、Maestro、Mosaic、Cornstarch v4（ICML'26）、BigMac（O(1) 编码器激活）、Megatron 异构并行（2605.27678，开源）、Entrain",
+   "2026-06 M*（2606.12688）、FlowTrain（2606.23087，MFU>50%）、Kamera（位置无关多模态 KV）；2026-07 HyperParallel-Mpipe（Ascend 910C）",
+   "2026-09 EAServe（PACT'26）；vLLM 图像剪枝 PR #38888 未合入关闭",
+   "截至 2026-10-02 vLLM main：ViT CUDA Graph（含双路径）、FP8 ViT attention、encoder DP、GPU 端融合归一化、四种视频解码后端、EVS/VidCom2、ECMooncakeConnector；Qwen3.5 config 去掉 DeepStack（deepstack_visual_indexes: []）"
+  ],
+  "misconceptions": [
+   "「图像 token 不能被 chunked prefill 切开」：对因果 LLM 不成立。vLLM 只把编码器输入整项调度，ViT 一次算完进 encoder cache，LLM 侧 placeholder 可以跨 chunk 切；只有 prefix-LM（Gemma 4 图内双向）和 TPU 场景要整图",
+   "「ViT 才 0.4B 可忽略」：平均很小（LongCat 视觉 89.85 vs LLM 3531 TFLOPs），但 N² 注意力让 4K 图的 ViT 超过 8B LLM 的 prefill；训练的问题在方差，不在均值",
+   "「编码器跟 LLM 用同样的 TP 不亏」：通信/计算比与 (TP−1)/d 成正比，小 d 的 ViT 在 TP=8 时被通信主导；vLLM/SGLang/Seed1.5-VL/K2.5/LongCat 都给编码器单独 DP",
+   "「DP rank 间重排样本会改变训练结果」：只改梯度累加顺序；前提是 loss 按全局 token 数归一化（这是我的解读，待核对）",
+   "「EPD 总是更好」：多用卡，单图流量收益很小（vLLM 23→24 QPS），图少时编码池闲置",
+   "「多模态前缀缓存只要哈希图片」：还要把块内偏移放进键；KV 仍是位置相关的，同一张图换位置只能复用 encoder cache",
+   "「剪掉一半视觉 token 就快一半」：层内剪枝与 FlashAttention 冲突（FLOPs +2.8%、延迟 +26.8%）；引擎里 placeholder 数必须事先定，只能定额剪",
+   "「FP8 checkpoint 就是整个模型 FP8」：Qwen3-VL FP8 整段 ViT 保持 BF16",
+   "「Talker 只是接在文本后的 TTS」：Talker 以 Thinker 隐藏状态为条件，两者是有数据依赖的并发 AR 引擎",
+   "「多模态训练慢是因为 ViT 算得慢」：Optimus 测到一步中约 48% 是气泡，DistTrain 测到预处理秒级，慢在等待"
+  ],
+  "open_questions": [
+   "InternVL3.5 DvD 的加速数字表（§3.15）未拿到",
+   "Qwen3-VL / Qwen3-Omni 训练时编码器放置与均衡方式未披露",
+   "Megatron 异构并行（MIMO）开源代码路径与 API 未核对",
+   "vLLM 中哪些模型强制 disable_chunked_mm_input：只确认 encoder-decoder 与 Gemma 4（prefix-LM），Gemma 3、DeepSeek-V4 vision 未逐个核对",
+   "Qwen3-VL 视频处理器 longest_edge 是单帧还是全部帧像素：未核实",
+   "MegaScale-Omni MFU「17.0%→38.2%」的语义需读原图",
+   "DistTrain 1172 vs 1176 GPU 的出入",
+   "重排样本与 loss 归一化的关系需读 Megatron/XTuner loss 实现",
+   "成本账、TP 通信/计算比都是自算，需附脚本并标注 H100 F 与 NVLink BW 取值",
+   "EVS 相似度度量细节、MPIC/Kamera/Omni-Flow/2603.12707/Trident/Lakestream 只读了摘要",
+   "vllm-omni 的 qwen3_omni_moe.yaml stage 配置 404 未取到",
+   "Step-3 AFD 对视觉部分的部署未核实"
+  ]
+ },
+ {
+  "key": "landscape-2026",
+  "file": "/home/ljb/JavaZeroo.github.io/drafts/mm/survey/landscape-2026.md",
+  "one_line": "2025-07 到 2026-10 出了哪些多模态模型，每个模型在编码器、连接器（每个 LLM token 管多少像素）、LLM 侧位置编码、视频时间编码、输出端这五格各选了什么；哪些格子已经收敛、哪些还在分歧；哪些模型的资料够拆成像 K3、V4 那样的连载。",
+  "candidate_posts": [
+   {
+    "title": "Qwen3-VL 到 Qwen3.5：ViT 没换，LLM 侧的接法换了三次",
+    "kind": "model-case",
+    "priority": 1,
+    "points": [
+     "五格对照：Qwen2.5-VL → Qwen3-VL → Qwen3.5 → Qwen3.8，每一格的改动都用 config 佐证。ViT 从 Qwen3-VL 起一直是 27 层、hidden 1152、patch 16、merge 2、temporal 2",
+     "ViT 内同时用 2D-RoPE 和 48×48 可学习绝对位置插值（num_position_embeddings 2304），要讲清为什么两种一起用",
+     "Interleaved-MRoPE：比较分块分配和交错分配。235B 的配置是 [24,20,20]；Qwen3.5 只对 1/4 的维度旋转（[11,11,10]），而且只在每 4 层中的那一层 Gated Attention 上加",
+     "DeepStack 把 ViT 第 8、16、24 层的特征加到 LLM 前三层。Qwen3.5 起 config 里这一项为空、代码里也删了，这件事只在 config 和代码里看得到，没有报告解释",
+     "视频用 temporal patch 2 加文本时间戳 <3.0 seconds>；附 token 账",
+     "训练：预训练分四段扩到 256K；loss 用 sqrt 归一；Qwen3.5 改成 early fusion，自称训练效率接近纯文本的 100%"
+    ],
+    "derivations": [
+     "视觉 token 通式 N = ⌈H/(p·s)⌉⌈W/(p·s)⌉，ℓ = 32 px",
+     "RoPE 的频率对在分块分配与交错分配下各归哪一轴（对照 recomposition_frequencies 代码）",
+     "sqrt 归一下每个 token 的梯度权重 ∝ 1/√n_j"
+    ],
+    "prerequisites": [
+     "站内 RoPE/YaRN 调研",
+     "知识篇：图像怎么变 token",
+     "知识篇：位置编码扩到 2D/3D"
+    ],
+    "key_sources": [
+     "Qwen3-VL Technical Report, arXiv 2511.21631",
+     "HF config Qwen/Qwen3-VL-235B-A22B-Instruct、Qwen3.5-397B-A17B、Qwen3.6-35B-A3B、Qwen3.8-27B、Qwen3.8-Flash-Next",
+     "transformers src/transformers/models/qwen3_vl/modeling_qwen3_vl.py、qwen3_5/modeling_qwen3_5.py"
+    ],
+    "source_quality": "Qwen3-VL 的报告、代码、config 都齐。Qwen3.5/3.6/3.8 没有技术报告，只有 model card、config 和代码，相关结论要标注「只在代码里可见」",
+    "figures": [
+     "Qwen 四代五格对照矩阵",
+     "64 个频率对的条带图：分块 vs 交错",
+     "DeepStack 注入示意（ViT 层 → LLM 层）"
+    ]
+   },
+   {
+    "title": "Qwen3-Omni 与 Qwen3.5-Omni：Thinker–Talker 从 MoE 换到混合注意力",
+    "kind": "model-case",
+    "priority": 1,
+    "points": [
+     "三段流水线 Thinker → Talker → Code2Wav。Thinker 48 层、128 专家激活 8；Talker 20 层、128 专家激活 6",
+     "AuT 编码器替换 Whisper：32 层，在 2000 万小时数据上从零训练，用 block-wise window attention 支持预填缓存",
+     "Talker 读 Thinker 第 24 层的多模态 hidden（accept_hidden_layer 24）。语音是 16 个码本 × 2048，第 0 个码本由主干出，其余由 5 层 MTP 补齐",
+     "Code2Wav 总上采样 1920 倍，24 kHz 下对应 12.5 Hz；理论首包延迟 234 ms",
+     "Qwen3.5-Omni：Thinker 和 Talker 都换成 Hybrid-Attention MoE；AuT 降到 6.25 Hz；ARIA 约束语音与文本的累计 token 比例；视频时间改用文本时间戳，不再用 TMRoPE；首包 Flash 235 ms、Plus 435 ms"
+    ],
+    "derivations": [
+     "音频进上下文的速率账：10 h × 3600 × 6.25 = 225k < 256K",
+     "首包延迟分解（与 omni.md D1 共用）",
+     "ARIA 的前缀比例约束"
+    ],
+    "prerequisites": [
+     "MC1 前三篇或知识篇",
+     "audio-speech.md 中的 RVQ 与 codec",
+     "omni.md 中的首包延迟账"
+    ],
+    "key_sources": [
+     "Qwen3-Omni Technical Report, arXiv 2509.17765",
+     "Qwen3.5-Omni Technical Report, arXiv 2604.15804",
+     "HF Qwen/Qwen3-Omni-30B-A3B-Instruct config.json",
+     "transformers qwen3_omni_moe/modeling_qwen3_omni_moe.py"
+    ],
+    "source_quality": "Qwen3-Omni 的报告、权重、代码都齐。Qwen3.5-Omni 只有报告，没找到权重。和 omni.md 的 P1-b、P2-b 重叠，二选一：机制放知识篇，连载只讲 Qwen 自己的选择",
+    "figures": [
+     "Thinker–Talker 时序图（标出接入层与码本）",
+     "各家音频 token 率条形图"
+    ]
+   },
+   {
+    "title": "DeepSeek-OCR 1 与 2：把文本渲染成图，能省多少 token、损失多少精度",
+    "kind": "model-case",
+    "priority": 1,
+    "points": [
+     "DeepEncoder 按顺序是 SAM-base 80M（窗口注意）、16× 卷积压缩、CLIP-large 300M（全局注意）。要讲清为什么这样排：高分辨率下激活显存要低",
+     "五种模式的 token 数：Tiny 64、Small 100、Base 256、Large 400、Gundam 动态。都可以用每 token 64 px 推出来",
+     "压缩比 ρ = 文本 token 数 / 视觉 token 数。ρ<10 时精度约 97%，ρ≈20 时约 60%；Fox 基准的 Table 2",
+     "OCR 2 用 Qwen2-0.5B 替换 CLIP：视觉 token 之间双向注意，可学习的 causal flow query 用因果注意；每图 256–1120 token；OmniDocBench 从 87.36 升到 91.09",
+     "和 Glyph（智谱）、LensVLM（Apple）对照，讲清视觉-文本压缩这条路的边界"
+    ],
+    "derivations": [
+     "窗口注意与全局注意在高分辨率下的激活显存账",
+     "压缩比与精度曲线",
+     "视觉 token 与 flow query 的分块注意力掩码（式 1）"
+    ],
+    "prerequisites": [
+     "知识篇：图像怎么变 token"
+    ],
+    "key_sources": [
+     "DeepSeek-OCR: Contexts Optical Compression, arXiv 2510.18234",
+     "DeepSeek-OCR 2: Visual Causal Flow, arXiv 2601.20552",
+     "HF deepseek-ai/DeepSeek-OCR-2 deepencoderv2.py",
+     "Glyph arXiv 2510.17800；LensVLM arXiv 2605.07019"
+    ],
+    "source_quality": "两篇论文、权重、推理代码都齐。篇幅小（3–4 篇），和站内 DeepSeek 系列的读者重合度高",
+    "figures": [
+     "DeepEncoder 串联方块图",
+     "压缩比-精度曲线",
+     "OCR 2 的注意力掩码分块图"
+    ]
+   },
+   {
+    "title": "LongCat-Flash-Omni：560B 级 omni 的结构与模态解耦并行",
+    "kind": "model-case",
+    "priority": 2,
+    "points": [
+     "视觉编码器 LongCat-ViT 637M：2D-RoPE；原生分辨率，边长取 112 的倍数，patch 数在 576–5832 之间",
+     "视频按 2 FPS 采样，用 3D 卷积在时间维压 2×；时间戳写成文本 Second{i}",
+     "流式音频编码器：输入 Fbank，每帧 80 ms，用 FSMN。LongCat-Audio-Codec 4 个码本、16.67 Hz，其中 1 个语义码本、3 个声学码本",
+     "音视频按 1 秒 chunk 交错；模型回复期间改成 2 秒 chunk、0.5 FPS 稀疏采样",
+     "LLM 是 ScMoE 加零计算专家，每 token 激活 18.6B–31.3B（平均 27B），上下文 128K",
+     "训练用 MDP：编码器走 HSDP 加全重算，LLM 走 PP + ZeRO-1 + CP + EP，吞吐超过纯文本训练的 90%",
+     "可选续篇：LongCat-Next 的 dNaViT 离散化（RQ 8 级，每级 16384 码本）"
+    ],
+    "derivations": [
+     "MDP 的显存与通信账",
+     "音视频 chunk 的 token 预算",
+     "残差量化（RQ）的误差递减"
+    ],
+    "prerequisites": [
+     "站内并行总览、DP/ZeRO、1F1B",
+     "知识篇 omni"
+    ],
+    "key_sources": [
+     "LongCat-Flash-Omni Technical Report, arXiv 2511.00279",
+     "LongCat-Next, arXiv 2603.27538",
+     "HF meituan-longcat/LongCat-Flash-Omni modeling_longcat_flash.py；LongCat-Audio-Codec"
+    ],
+    "source_quality": "报告细节多，权重开源，HF 上有模型代码。系统部分可以和站内 K3 的系统篇对照",
+    "figures": [
+     "MDP 单步时间线（与站内 K3 第 8 篇的气泡图并排）",
+     "音视频 chunk 交错时间轴"
+    ]
+   },
+   {
+    "title": "Gemma 4：同一代里既有带编码器的版本，也有无编码器的 12B",
+    "kind": "model-case",
+    "priority": 2,
+    "points": [
+     "150M 编码器（16 层、768）和 550M 编码器（27 层、1152）的结构，见 Table 10",
+     "2D-RoPE 加分轴绝对位置表：x、y 各查一张表，表的形状是 (2, 10240, hidden)",
+     "3×3 池化后每 token 48 px；token 预算分 70 / 140 / 280 / 560 / 1120 五档，默认 280，和 Gemini 3 的 media_resolution 档位一致",
+     "12B Unified 的输入：48×48×3 像素块经一次 35M 参数的矩阵乘进 LLM；音频取 40 ms 原始波形，即 640 维",
+     "音频编码器沿用 USM 结构的 Conformer，从 680M 降到 305M；训练时编码器冻结"
+    ],
+    "derivations": [
+     "档位预算下的等比缩放因子",
+     "去掉编码器后 LLM 浅层要多做多少计算（对照 ViT/LLM 算力比）"
+    ],
+    "prerequisites": [
+     "知识篇：视觉编码器",
+     "知识篇：图像怎么变 token"
+    ],
+    "key_sources": [
+     "Gemma 4 Technical Report, arXiv 2607.02770",
+     "transformers gemma4/modeling_gemma4.py",
+     "HF google/gemma-4-31B-it、gemma-4-12B-it config"
+    ],
+    "source_quality": "报告、代码、config 都齐，篇幅约 3 篇",
+    "figures": [
+     "编码器与无编码器两条通路对照图",
+     "档位预算与分辨率的关系曲线"
+    ]
+   },
+   {
+    "title": "GLM-V 一族：从 GLM-4.1V 到 GLM-5.3-Flash 的视觉通路",
+    "kind": "model-case",
+    "priority": 3,
+    "points": [
+     "GLM-4.1V/4.5V：编码器从 AIMv2-Huge 初始化；位置编码是 2D-RoPE 加双三次插值的绝对位置（式 2）；视频用 3D 卷积；LLM 侧用 3D-RoPE（[8,12,12]）；RL 用 RLCS",
+     "GLM-4.6V：工具调用可以直接传图，上下文 128K",
+     "GLM-5V-Turbo：CogViT 先用 SigLIP2 和 DINOv3 双教师做 MIM 蒸馏，再用 NaFlex 加 SigLIP loss 训练；MTP 里所有视觉 token 换成同一个可学习的 <|image|>（MMTP）",
+     "GLM-5.3-Flash：34 层 KDA 加 11 层 MLA，MLA 的 qk_rope_head_dim 为 0。要讲清 LLM 里没有 RoPE 时图像 token 的位置从哪来"
+    ],
+    "derivations": [
+     "双三次插值位置公式",
+     "无 RoPE 的 MLA 加 KDA 时，空间信息怎么传进 LLM（属于我的解读）"
+    ],
+    "prerequisites": [
+     "站内 K3 的 KDA 与 MLA 篇"
+    ],
+    "key_sources": [
+     "GLM-4.5V and GLM-4.1V-Thinking, arXiv 2507.01006",
+     "GLM-5V-Turbo, arXiv 2604.26752",
+     "HF zai-org/GLM-4.6V、GLM-5.3-Flash config；transformers glm4v_moe、glm5_next"
+    ],
+    "source_quality": "4.1V/4.5V 的报告详细。5V-Turbo 的报告偏训练和 agent，结构数字少。5.3-Flash 只有 config，没找到报告。建议等 5.3-Flash 报告出来再定",
+    "figures": [
+     "三代 GLM-V 的五格对照"
+    ]
+   },
+   {
+    "title": "Kimi K2.5 补篇：联合文本-视觉预训练的配比与 zero-vision SFT",
+    "kind": "model-case",
+    "priority": 3,
+    "points": [
+     "Table 1：在固定总 token 预算下，早融合 10% 视觉优于晚融合 50%",
+     "在 K2-Base 上用 15T 图文混合 token 续训",
+     "zero-vision SFT：只用文本 SFT 数据，图像操作通过 IPython 代理",
+     "视觉 RL 反过来提升文本：MMLU-Pro 从 84.7 到 86.4，GPQA-Diamond 从 84.3 到 86.4",
+     "DEP 把每步拆成三段；K2.6 的 config 与 K2.5 相同"
+    ],
+    "derivations": [
+     "固定预算下融合时机与配比的对照表"
+    ],
+    "prerequisites": [
+     "站内 K3 第 6、7、8 篇"
+    ],
+    "key_sources": [
+     "Kimi K2.5: Visual Agentic Intelligence, arXiv 2602.02276",
+     "HF moonshotai/Kimi-K2.5 modeling_kimi_k25.py"
+    ],
+    "source_quality": "报告和代码都齐。MoonViT 的结构和系统部分站内已经写过，独特内容只有训练配方，并入 K3 连载写一篇补篇即可",
+    "figures": [
+     "早、中、晚融合的 token 配比示意"
+    ]
+   },
+   {
+    "title": "原生统一生成：Emu3.5 与 HunyuanImage 3.0",
+    "kind": "model-case",
+    "priority": 3,
+    "points": [
+     "Emu3.5：在 10T+ 交错 token 上做 next-state 预测；DiDA 把逐 token 解码改成双向并行预测，单图约 20× 加速",
+     "HunyuanImage 3.0：80B 总参数、13B 激活、64 专家，在一个统一的自回归框架里做生图",
+     "对照 GLM-Image（9B AR 加 7B DiT 解码器）和 InternVL-U（MLLM 加 MMDiT 头）"
+    ],
+    "derivations": [
+     "DiDA 从逐 token 解码到并行预测的步数账"
+    ],
+    "prerequisites": [
+     "知识篇：统一理解与生成"
+    ],
+    "key_sources": [
+     "Emu3.5, arXiv 2510.26583",
+     "HunyuanImage 3.0 Technical Report, arXiv 2509.23951",
+     "GLM-Image HF README；InternVL-U arXiv 2603.09877"
+    ],
+    "source_quality": "两篇报告和权重都有，但 HunyuanImage 3.0 的生成头机制还没细读。生成侧离 LLM 读者较远，建议先写知识篇，把它们当例子",
+    "figures": [
+     "统一理解与生成三条路线的方块图"
+    ]
+   }
+  ],
+  "scope_judgments": [
+   "闭源模型（GPT-5.x、Gemini 3.x、Claude、Seed2.0）不写架构，只写各家官方公开的「图像、音频计费规则」账本，可以单独成一篇知识文",
+   "值得做模型拆解连载的标准：开源权重、技术报告、可读的代码或 config 三样齐全，并且多模态部分有独特改动。按这个标准，第一批是 Qwen3-VL→Qwen3.5、Qwen3-Omni、DeepSeek-OCR 1/2；第二批是 LongCat-Flash-Omni、Gemma 4",
+   "Kimi K2.5 不单开连载，作为补篇并入站内 K3 连载；DeepSeek-V4.1 的视觉部分已在 V4.1 连载里规划",
+   "InternVL3.5、MiniCPM、Keye、Step、MiniMax-M3、Mistral、MiMo-V2.5 只在知识篇里当例子：要么资料不全（没有报告），要么独特点只有一两个",
+   "Nemotron 3 Nano Omni、LLaVA-OneVision-1.5、Molmo2 开放了数据和训练代码，适合「动手」类文章（例如在小模型上复现一个 VLM 的训练），不适合做架构拆解",
+   "视频生成（Sora 2、Veo、Seedance 2.0、Wan、HunyuanVideo）和纯生图（Qwen-Image、Seedream）离 LLM 读者较远，只在「生成侧」知识篇里占一节，暂不拆解",
+   "科学（Intern-S1/S2）、具身（VLA）、GUI agent 只在评测或 RL 话题里当例子，不进专栏主线"
+  ],
+  "overlaps_existing": [
+   "Kimi K3 连载第 6 篇（MoonViT-V2 的结构、通路、token 数、训练方式）：新专栏只引用。K2.5 的 MoonViT-3D 和 K3 同源，只补写差异",
+   "Kimi K3 第 7、8 篇（视觉编码器的两件事、编码器塞进流水线气泡、大图上下文并行）：编码器解耦的系统话题引用这两篇，并和 K2.5 DEP、LongCat MDP、DistTrain 做对照",
+   "DeepSeek-V4.1 连载第 7 篇（DeepSeek-ViT、3×3 pixel-unshuffle、两阶段训练、分模态 bias）和第 8 篇（EPD）：只引用；本专栏补上它在各家对照表里的位置（每 token 42 px、最多 1024 token、算力比约 0.46，我算的）",
+   "「大模型笔记」专栏：RoPE 与 YaRN 调研（M-RoPE 篇只讲多轴扩展）、MoE 与 aux-loss-free（分模态 bias 引用）、并行总览、DP/ZeRO、1F1B（MDP、DEP 引用）、serving cache（EPD 引用）、投机解码（Qwen3-Omni 的 MTP 码本预测不是投机解码，需要澄清）",
+   "姊妹调研 omni.md（首包延迟账、Thinker–Talker 细节、码本自回归方式）、audio-speech.md（codec、RVQ）、vision-encoder.md（SigLIP2、PE、DINOv3 谱系）：本篇只做横向对照，机制细节引用它们"
+  ],
+  "newest_2025_2026": [
+   "2025-09-22 Qwen3-Omni（arXiv 2509.17765）上线，同日 Qwen3-VL 权重上线；Qwen3-VL 报告 2025-11-26（2511.21631），提出 Interleaved-MRoPE、DeepStack 和文本时间戳",
+   "2025-10-21 DeepSeek-OCR（2510.18234）提出 contexts optical compression；2026-01-28 DeepSeek-OCR 2（2601.20552）用 LLM 当编码器",
+   "2025-10-31 LongCat-Flash-Omni（2511.00279）：开源 560B omni，提出模态解耦并行，吞吐超过纯文本训练的 90%",
+   "2025-10-30 Emu3.5（2510.26583）提出 DiDA 并行解码；2025-09-28 HunyuanImage 3.0（2509.23951）是 80B 生图 MoE",
+   "2026-02-02 Kimi K2.5（2602.02276）：早融合低比例的配比实验、zero-vision SFT、DEP",
+   "2026-02-04 ERNIE 5.0（2602.04705）：万亿参数统一自回归，用 next-group-of-tokens 目标和弹性训练",
+   "2026-02-16 Qwen3.5 改为 early fusion，config 和代码里都删掉了 DeepStack；之后 Qwen3.6（04-15）、Qwen3.8（08-05）、Qwen3.8-Flash-Next（08-24，Qwen4 架构预览）沿用同一个 ViT",
+   "2026-03-29 LongCat-Next（2603.27538）：离散的原生多模态，dNaViT 做 8 级 RQ",
+   "2026-04-01 GLM-5V-Turbo（2604.26752）：自研 CogViT 和 MMTP；2026-08-26 GLM-5.3-Flash 开源，是 GLM-5 系列第一个原生多模态模型，LLM 是 KDA 加不带 RoPE 的 MLA",
+   "2026-04-02 Gemma 4 发布；2026-06-03 发布无编码器的 12B Unified；报告 2607.02770",
+   "2026-04-17 Qwen3.5-Omni（2604.15804）：AuT 降到 6.25 Hz，引入 ARIA，文本时间戳取代 TMRoPE；未见开源权重",
+   "2026-04-27 Nemotron 3 Nano Omni（2604.24954）：C-RADIOv4-H 与 Parakeet，用 EVS 加 Conv3D 削减 70% 视频 token",
+   "2026-04-30 MiniCPM-o 4.5（2604.27393）：用 Omni-Flow 做全双工",
+   "2026-06-09 Keye-VL-2.0（2606.10651）：第一个把 DSA 用到 GQA 多模态模型的工作，上下文 256K",
+   "2026-07-25 微软 Mage-VL：编解码器原生的流式 VLM，Mage-ViT 4B 从零训练",
+   "2026-07-27 Kimi K3（2607.24653）与 2026-09-17 DeepSeek-V4.1-Flash（2609.19969）都自研 ViT，站内已有连载或已规划",
+   "2026-08-18 MoE-ViE（2608.17402）：MoE 视觉编码器",
+   "闭源侧：Claude 4.7 起视觉进入高分辨率档（长边 2576 px，上限 4784 token）；OpenAI GPT-5.2 起改为按 32×32 patch 计数再乘 1.2；Gemini 3 按 media_resolution 档位给 280 到 2240 token"
+  ],
+  "misconceptions": [
+   "「原生多模态」不等于没有编码器。Qwen3.5 的 early fusion 仍带 27 层 ViT，真正去掉编码器的是 Gemma 4 12B Unified",
+   "「多模态模型都用 SigLIP」不成立。2026 年自研 ViT 明显增多：DeepSeek-ViT、MoonViT-V2、CogViT、LongCat-ViT、Mage-ViT、Mistral Medium 3.5",
+   "DeepStack 不是 Qwen 的标配。只有 Qwen3-VL 和 Qwen3-Omni 有，Qwen3.5 起删掉了",
+   "LLM 里不一定要有 2D/3D RoPE。K3 和 GLM-5.3-Flash 的 MLA 不加旋转，DeepSeek、Step、MiniMax、Gemma 4 只用 1D 位置。空间信息在 ViT 里就编进 token 内容了",
+   "视频时间不一定靠 position id 对齐。Qwen3-VL、GLM-4.5V、LongCat-Omni、Qwen3.5-Omni 都改成了文本时间戳",
+   "各家一张图的 token 数差很多。同一张 1080p 截图，Gemma 4 默认 280，Gemini 3 high 1120，DeepSeek-V4.1 约 1008，Qwen 2040，Claude 4.7+ 2691",
+   "token 越少不等于越省。合并比例越大，算力越往 ViT 转移；按我的估算，Step3 的 ViT 线性层算力约为 LLM 的 1.8 倍",
+   "DeepSeek-OCR 没有证明「视觉 token 能无损压缩 10 倍文本」。它测的是把渲染图解码回原文的精度：ρ<10 时约 97%，ρ≈20 时约 60%，和长上下文推理是两回事",
+   "omni 不是 VLM 加 TTS。Talker 读的是 Thinker 第 24 层的多模态 hidden，整套端到端训练",
+   "统一理解与生成多数不是纯自回归。主流是 AR 加扩散解码器，或 MLLM 加扩散头；Emu3.5 推理时也改成了并行预测",
+   "「96× 压缩」要看分母。MiniCPM-V 4.5 是相对 ViT patch 数算的，如果相对 2×2 合并后的 token 数，只有 24×",
+   "多模态训练不一定比纯文本慢很多。编码器解耦后，K2.5 和 LongCat 报告约 90% 的纯文本吞吐，Qwen3.5 自称接近 100%"
+  ],
+  "open_questions": [
+   "Qwen3.5 为什么删 DeepStack：没有技术报告解释，只有 config 和代码能证明它被删了",
+   "Qwen3.5-Omni 是否开源，没查到权重；报告里是否真有 Slow-Fast 视频编码，两处来源说法矛盾，需要读 PDF §2.3",
+   "GLM-5.3-Flash、MiMo-V2.5、Step-3.7-Flash、MiniMax-M3 都没找到整模型技术报告，参数量来自二手报道",
+   "GLM-5.3-Flash 的 ViT 是否就是 CogViT",
+   "HunyuanImage 3.0 的生成头是离散 token 还是同一网络里的扩散过程",
+   "LongCat-Flash-Omni 的 ViT 输出后有没有空间合并",
+   "Kimi K2.6 的 config 和 K2.5 完全相同，「新增视频输入」只来自二手报道",
+   "闭源模型：GPT-5.1 之后各版本的发布日期、gpt-6-astra 是什么、Gemini 3.x 的准确发布日期都没核实；Gemini 音频是 25 还是 32 token/s，两页官方文档写法不一致；Meta 在 Llama 4 之后只查到 Muse Spark，是否开源、是否多模态都未知（WebSearch 配额已用完）",
+   "Seed2.0 model card（2607.00248）的视觉部分没读到",
+   "Step3 的 ViT 约 4.3B 是我按 config 估算的，官方没给",
+   "ERNIE 5.0 是否开源权重未核实"
+  ]
+ }
+]
