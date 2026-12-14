@@ -1,0 +1,50 @@
+---
+import { attentionDrawings, type AttentionKind, type Tone } from './attention-visual';
+interface Props { kind: AttentionKind }
+const { kind } = Astro.props;
+const drawing=attentionDrawings[kind];
+const prefix=`attn-${kind}`;
+const tones:Tone[]=['q','kv','value','index','cache','neutral'];
+---
+<figure class="attention-visual" data-no-zoom data-attention-figure={kind}>
+  <div class="tensor-canvas">
+    <svg viewBox={`0 0 ${drawing.width} ${drawing.height}`} role="img" aria-labelledby={`${prefix}-title ${prefix}-desc`}>
+      <title id={`${prefix}-title`}>{drawing.title}</title>
+      <desc id={`${prefix}-desc`}>{drawing.subtitle} {drawing.caption} 方格和条高用于示意运算，真实尺寸以标签为准。</desc>
+      <defs>{tones.map(tone=><marker class={tone} id={`${prefix}-${tone}`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10Z" /></marker>)}</defs>
+      <text class="figure-title" x="30" y="40">{drawing.title}</text>
+      <text class="figure-subtitle" x="30" y="75">{drawing.subtitle}</text>
+      {drawing.marks.map(mark=>{const Tag=mark.tag;return <Tag {...mark.attrs}>{mark.text}</Tag>;})}
+      {drawing.notes.map((note,i)=><text class="figure-note" x="30" y={drawing.height-25-(drawing.notes.length-1-i)*24}>{note}</text>)}
+    </svg>
+  </div>
+  <figcaption>{drawing.caption}</figcaption>
+</figure>
+<style>
+  .attention-visual { margin: 2rem 0; padding: .8rem .6rem .5rem; border: 1px solid var(--border); border-radius: var(--r); background: var(--surface); }
+  .tensor-canvas { overflow-x: auto; }
+  .tensor-canvas > svg { display: block; width: 100%; min-width: 980px; height: auto; font-family: var(--font-sans); }
+  .q { --c: var(--cat-indigo); }
+  .kv { --c: var(--cat-cyan); }
+  .value { --c: var(--cat-emerald); }
+  .index { --c: var(--cat-rose); }
+  .cache { --c: var(--cat-amber); }
+  .neutral { --c: var(--text-2); }
+  .figure-title { fill: var(--text); font-size: 23px; font-weight: 700; }
+  .figure-subtitle { fill: var(--text-2); font-size: 13px; }
+  .figure-note { fill: var(--text-2); font-size: 12.5px; }
+  .tensor-label { fill: var(--c); }
+  .cell { fill: color-mix(in srgb,var(--c) 34%,var(--bg-2)); stroke: var(--c); stroke-width: 1.2; }
+  .muted-cell { fill: var(--bg-2); stroke: var(--border); stroke-width: 1; }
+  .solid { fill: var(--c); }
+  .panel { fill: color-mix(in srgb,var(--c) 3%,var(--bg-2)); stroke: color-mix(in srgb,var(--c) 32%,var(--border)); stroke-width: 1; }
+  .panel.cache { stroke: var(--c); stroke-dasharray: 6 4; }
+  .operation,.projection,.operator { fill: color-mix(in srgb,var(--c) 9%,var(--bg-2)); stroke: var(--c); stroke-width: 1.5; }
+  .sink { fill: var(--muted); stroke: var(--text-2); stroke-width: 1; stroke-dasharray: 3 3; }
+  .flow,.detail { fill: none; stroke: var(--c); stroke-width: 1.5; stroke-linejoin: round; stroke-linecap: round; }
+  .detail { stroke-width: 1.1; }
+  .axis { fill: none; stroke: var(--border); stroke-width: 1; }
+  .orbit { fill: none; stroke: var(--border); stroke-width: 1.4; stroke-dasharray: 3 3; }
+  marker path { fill: var(--c); }
+  figcaption { margin-top: .65rem; color: var(--text-2); font-size: .88rem; line-height: 1.7; }
+</style>

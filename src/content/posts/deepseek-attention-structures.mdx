@@ -1,8 +1,8 @@
 ---
 title: "DeepSeek 注意力结构对比：MHA、GQA、MLA、DSA、CSA、HCA、CSA2"
 pubDate: 2026-09-23 11:20:00
-updatedDate: 2026-10-22 12:00:00
-description: "以 HuggingFace 上 deepseek-ai 各代模型的官方推理代码为准，把七种注意力结构各做成一段分步动画：每一代砍的是哪个量、怎么砍、代价是什么。"
+updatedDate: 2026-11-12 12:00:00
+description: "用内嵌 SVG 的向量条、矩阵格子和连线讲清七种注意力结构：看见 query 与 key 的配对、score 的形成、权重汇总，以及缓存如何共享和压缩。"
 categories:
   - "📝学习"
 tags:
@@ -13,23 +13,18 @@ tags:
 draft: false
 ---
 
-import KvHero from '../../components/dsattn/KvHero.astro';
 import DsAttnMindmap from '../../components/dsattn/DsAttnMindmap.astro';
-import MhaOps from '../../components/dsattn/MhaOps.astro';
-import GqaOps from '../../components/dsattn/GqaOps.astro';
-import MlaOps from '../../components/dsattn/MlaOps.astro';
-import DsaOps from '../../components/dsattn/DsaOps.astro';
-import CsaOps from '../../components/dsattn/CsaOps.astro';
-import HcaOps from '../../components/dsattn/HcaOps.astro';
-import Csa2Evolution from '../../components/v41/Csa2Evolution.astro';
+import AttentionFigure from '../../components/dsattn/AttentionFigure.astro';
 
 :::note{type="info"}
-2026-10-22 更新：正文精简了一半，每一代的张量流图换成了分步动画。注意力和 KV cache 的基础挪到了入门篇[《注意力与 KV cache》](/2026/10/22/llm-attention-kv-cache/)。
+2026-11-12 更新：用内嵌 SVG 的向量条、矩阵格子、配对连线和权重条替换图内推导公式。MLA 分成 query 生成、score 形成和缓存吸收三张图；维度直接标在图形旁边。注意力和 KV cache 的基础见[《注意力与 KV cache》](/2026/10/22/llm-attention-kv-cache/)。
 :::
 
-DeepSeek 从 2024 年初的 V1 到 2026 年 9 月的 V4.1-Flash，注意力结构改了六轮：MHA → GQA → MLA → DSA → CSA / HCA → CSA2。每一轮砍掉 KV cache 或注意力计算里的一个量。下面每一代配一段分步动画：从上一代那一层的算子图出发，一步改一处，新增、改动、去掉的算子分别圈出来，右边累积列出改了什么。
+DeepSeek 从 2024 年初的 V1 到 2026 年 9 月的 V4.1-Flash，注意力结构改了六轮：MHA → GQA → MLA → DSA → CSA / HCA → CSA2。每一轮砍掉 KV cache 或注意力计算里的一个量。下面用静态图展开每种结构的数学关系，并注明推理时的等价变形与缓存内容。
 
-结构与数字以 HuggingFace 上 `deepseek-ai` 各 repo 的官方推理代码和 `config.json` 为准，只在代码里看得到的细节会标出来。CSA、HCA 的完整推导在 [DeepSeek-V4 连载](/2026/09/05/deepseek-v4-01-kv-compression/)的第 1–3 篇，CSA2 在 [V4.1 连载第 2 篇](/2026/10/02/deepseek-v41-02-csa2/)，这篇只做对比。
+结构按论文的数学定义展开，具体维度和归一化位置与 `deepseek-ai` 官方推理代码、`config.json` 对齐。CSA、HCA 的完整推导在 [DeepSeek-V4 连载](/2026/09/05/deepseek-v4-01-kv-compression/)的第 1–3 篇，CSA2 在 [V4.1 连载第 2 篇](/2026/10/02/deepseek-v41-02-csa2/)。
+
+**读图约定：**一条横向格子表示向量；历史缓存画成多行，每行对应一个位置，横向是特征。点积把一对向量汇成一个数，加权求和则把多行汇成一行。维度以旁边的 shape 标签为准，格子数量和条高只作示意，不代表模型的实际激活值。图中固定一个 batch 样本和当前 token，$N$ 是含当前 token 的可见历史长度；放大单个头的图会注明。虚线框表示缓存，残差与 FFN 在图外。
 
 ## 注意力的开销由五个量决定
 
@@ -53,7 +48,7 @@ $$
 
 第一代没有自研的注意力。deepseek-llm-7B 和 DeepSeekMoE-16B 都是标准 MHA，分别是 32 个头和 16 个头，每个 query 头有自己的 K、V。deepseek-llm 的 repo 里连模型代码都没有，config 写着 `model_type: llama`，直接复用 transformers 的 Llama 实现。
 
-<MhaOps caption="DeepSeek-V1-7B 一层注意力的算子图（decode 一步），逐步搭起来。" />
+<AttentionFigure kind="mha" />
 
 代价是 cache 和每一步要读的字节都正比于 KV 头数，模型越大越贵。67B 如果也用 MHA，每 token 约 3 MiB，这就是下一代要解决的问题。
 
@@ -61,23 +56,40 @@ $$
 
 decode 卡在显存带宽上，cache 的大小和每一步读的字节都正比于 $n_{kv}$。GQA 是 Google 在 2023 年提出的，DeepSeek 在 67B 上采用：64 个 query 头每 8 个一组，同组共用一份 K、V。
 
-<GqaOps caption="从「假如 67B 用 MHA」出发：k_proj、v_proj 只出 8 组，读出后多一个 repeat_kv。" />
+<AttentionFigure kind="gqa" />
 
-代价是 KV 侧只剩 8 组，表达能力下降。GQA 论文的消融显示质量损失远小于省下的 8 倍开销。常见的误解是 cache 会因为 `repeat_kv` 变大，其实 `repeat_kv` 只是计算时的 `expand`。
+代价是 KV 侧只剩 8 组，表达能力下降。GQA 论文的消融显示质量损失远小于省下的 8 倍开销。常见的误解是持久 cache 会因为 `repeat_kv` 变大；实际 cache 始终只有 8 组，读出后的 `expand` / `reshape` 是否产生临时副本取决于实现。
 
 ## MLA（DeepSeek-V2 / V3）：砍每条的维度
 
-GQA 还在按组存完整的 K 和 V，组数再少，每组也是 $2 \times 128$ 个数。V2 换了个问法：能不能把 K、V 联合压成一条低秩的 latent，只存 latent？
+GQA 还在按组存完整的 K 和 V，组数再少，每组也是 $2 \times 128$ 个数。MLA 让每个头的内容 Key 和 Value 都由同一条 512 维 latent 线性生成；位置则由另一条 64 维 Key 承担。先看这些向量怎样生成、怎样打分，再看为什么可以只缓存 latent。
+
+**Query 从哪里来。**以 V3 为例，$h_t$ 先经过低秩投影得到 $\widetilde c_t^Q\in\mathbb R^{1536}$，再做 RMSNorm，得到共享表示 $c_t^Q$。每个头从它生成一个 128 维内容 query 和一个 64 维位置 query。
+
+<AttentionFigure kind="mla-query" />
+
+RMSNorm 放在这里，是对两个分支的**共同输入**调整尺度：除以这 1536 个分量的均方根，再乘可学习的逐分量系数。它不改变维度，也不负责拆分。图中保留的是 V3 的归一化位置；“要分成两支”本身并不要求先做 RMSNorm，也不能把这个非线性算子任意移到投影后面并认为等价。
+
+对照实现时最容易混淆的是名字：`wq_a` 对应 $W^{DQ}$，其输出还不是某个头的 query；代码变量 `qr` 对应归一化后的 $c_t^Q$，**不是**数学里的位置 query $q_{t,i}^R$。`wq_b` 把所有头的内容与位置投影合在一次矩阵乘法中。对其中一个头，这等价于：
 
 $$
-c_t^{KV} = W^{DKV} h_t, \qquad
-k_{t,i} = W^{UK}_i\, c_t^{KV}, \qquad
-v_{t,i} = W^{UV}_i\, c_t^{KV} .
+\begin{bmatrix}q_{t,i}^{C}\\\widetilde q_{t,i}^{R}\end{bmatrix}
+=\begin{bmatrix}W_i^{UQ}\\W_i^{QR}\end{bmatrix}c_t^Q,
+\qquad [192,1536]\,[1536]\to[192],
+\qquad q_{t,i}^{R}=R_t\widetilde q_{t,i}^{R}.
 $$
 
-<MlaOps caption="从「每个头各存 K、V」出发改成 MLA：压成 latent、吸收上投影、位置单独走 64 维、query 也走低秩。" />
+因此 `split` 是取出投影结果中已经对应这两个分支的行；不是把 1536 维 latent 直接截成两段。128 个头合起来，投影输出是 $128\times(128+64)=24576$ 维。数学分支见 [V2 论文 §2.1](https://arxiv.org/html/2405.04434v5#S2.SS1)，这里的 RMSNorm 顺序与 [V3 官方推理实现](https://github.com/deepseek-ai/DeepSeek-V3/blob/main/inference/model.py) 对齐。
 
-MLA 省的是显存和访存，不省计算。吸收以后，每个头的点积从 192 维变成 576 维。query 侧也有一次低秩压缩（$c_t^Q$，1536 维），它不省 cache，省的是训练时的激活。
+**Score 怎样得到。**对一个历史位置 $j$，内容 query 与内容 Key 点积，得到一个标量；位置 query 与共享的位置 Key 点积，再得到一个标量。将两个标量相加并缩放，才得到 $s_{t,i,j}$。遍历 $N$ 个位置就得到长度为 $N$ 的 score 向量，softmax 沿这个位置轴归一化。
+
+<AttentionFigure kind="mla" />
+
+**为什么要把内容和位置分开。**内容 Key 满足 $k_{j,i}^C=W_i^{UK}c_j^{KV}$，它的上投影是与位置无关的固定线性映射，所以可以把矩阵乘法移到当前 query 一侧。若把 RoPE 插进内容 Key，上投影与历史位置的旋转就会耦合，不能再用同一个变换后的 query 直接和所有 latent 点积。因此 MLA 让独立的位置分支承担 RoPE。
+
+<AttentionFigure kind="mla-absorb" />
+
+这个等价变形省的是缓存和读取展开后 K、V 的开销，并不保证 FLOPs 更少：吸收前，两个点积分别是 128 维和 64 维；吸收后是 512 维和 64 维。query 侧的 1536 维低秩表示不进入 KV cache，它主要减少训练时的 query 激活开销。
 
 只在代码里看得到：HF repo 自带的 `modeling_deepseek.py` 只有展开的路径，缓存的是 128 个头完整的 K、V，比官方推理代码默认的 576 维 latent 大 71 倍。
 
@@ -85,7 +97,9 @@ MLA 省的是显存和访存，不省计算。吸收以后，每个头的点积�
 
 MLA 解决了存储，没解决计算：1M 上下文下，每个 query 仍要对全部 100 万条 latent 做注意力。DSA（DeepSeek Sparse Attention）先用一个便宜的打分挑出 top-2048 条，主注意力只看这些。
 
-<DsaOps caption="MLA 主路不变，右边加一条 lightning indexer：打分、选 top-2048，主注意力只取选中的条目。" />
+<AttentionFigure kind="dsa" />
+
+这里要分清结构和参考实现：`model.py` 的 decode 分支先算全部 $N$ 个分数，再用 top-k 下标生成 mask。真正把主注意力工作量缩到 $M = \min(2048,N)$，需要稀疏内核只读取这些条目；mask 本身不会自动省去已经完成的全量点积。
 
 代价是 indexer 本身仍随长度线性增长，1M 时每层约 16.4 GFLOP，只是用 FP8、常数小。DSA 省计算不省显存，和 MLA 正好互补。
 
@@ -93,7 +107,7 @@ MLA 解决了存储，没解决计算：1M 上下文下，每个 query 仍要对
 
 DSA 的 cache 还是每个 token 一条，而且 indexer 的打分量随条目数增长。V4 开始减少存的条目数：每 4 个 token 压成一条，检索也改在压缩条目上做。
 
-<CsaOps caption="从 V3.2 的 DSA 出发改成 CSA。数字按 V4-Pro。" />
+<AttentionFigure kind="csa" />
 
 代价是压缩会丢掉块内的细节，所以最近 128 个 token 原样保留、走滑窗。K = V 带来的输出反旋转和 attention sink 的推导见 [V4 连载第 3 篇](/2026/09/05/deepseek-v4-03-hybrid-attention/)。
 
@@ -101,7 +115,7 @@ DSA 的 cache 还是每个 token 一条，而且 indexer 的打分量随条目�
 
 同一个 V4 里还有一种更极端的选择：压缩率拉到 128，1M 上下文只剩 8192 条，全部看一遍也算得起，indexer 就可以去掉。
 
-<HcaOps caption="从 CSA 出发：压缩率拉到 128，indexer 整条去掉。" />
+<AttentionFigure kind="hca" />
 
 和 CSA 相比只有三处不同：压缩率 4 → 128、窗口不重叠、没有 indexer。代价是每条的分辨率低，只能粗读，所以 V4 让它和 CSA 按层交错。
 
@@ -109,7 +123,9 @@ DSA 的 cache 还是每个 token 一条，而且 indexer 的打分量随条目�
 
 V4 的 40 多层每层都自己压一份 KV、自己跑一遍 indexer，可这些层看的是同一段上下文。V4.1-Flash（2026.09，论文 2609.19969）让 KV cache 在层与层之间也共享，同时把每个数从 FP8 压到 FP4。
 
-<Csa2Evolution caption="CSA2 从 V4 的 CSA 演进而来的七步。左边是 encoder 的一组 6 层，右边是 decoder 的前 8 层。" />
+<AttentionFigure kind="csa2" />
+
+<AttentionFigure kind="csa2-sharing" />
 
 每条全局 KV 按 FP4 存，主 KV 288 B、indexer K 68 B，每个 token 摊到 2.5 条，乘起来正好是官方宣称的 890 B / token。压缩算子也简化了：窗口不重叠，去掉了块内位置偏置，indexer K 直接从主 KV 投影。
 
@@ -117,16 +133,16 @@ V4 的 40 多层每层都自己压一份 KV、自己跑一遍 indexer，可这�
 
 ## 总结：七代结构一张表
 
-同样放 1M 上下文，六代模型的 KV cache 各要几张 80 GB 的卡：
+统一换算到 1M 上下文，六代模型的全局 KV cache 分别有多大：
 
-<KvHero caption="1M 按 $2^{20}$ 个 token 算，只计随长度增长的全局 KV，不含权重和滑窗。V1 实际只支持 4K 上下文，这里只是把每 token 的字节数换算到同一长度。V3.2、V4-Flash、V4.1-Flash 三代取自 V4.1 论文 Figure 1b，其余按 config 算。" />
+<AttentionFigure kind="cache" />
 
 | 结构 | 首次出现 | 砍的量 | 每 token KV cache | 每个 query 看多少 | 注意力形式 | 主要代价 |
 |---|---|---|---|---|---|---|
 | MHA | V1-7B（2024.01） | —（基线） | 480 KiB（30 层） | 全部 $n$ | 32 头各自 KV | cache ∝ 头数 |
 | GQA | V1-67B（2024.01） | KV 头数 64→8 | 380 KiB（95 层） | 全部 $n$ | 64 Q 头共享 8 组 KV | KV 容量降 8× |
-| MLA | V2 / V3（2024.05/12） | 条目维度 →576 维 | 68.6 KiB（61 层 BF16） | 全部 $n$ | 推理时折叠成 MQA | 不省 FLOPs |
-| DSA | V3.2（2025） | 看的条目数 →2048 | 不变（+132 B 索引 key） | top-2048 token | MLA + indexer | indexer 仍 $O(n^2)$ |
+| MLA | V2 / V3（2024.05/12） | 条目维度 →576 维 | 68.6 KiB（61 层 BF16） | 全部 $n$ | 推理时折叠成 MQA | 不保证减少 FLOPs |
+| DSA | V3.2（2025） | 看的条目数 →2048 | 不变（+132 B 索引 key） | top-2048 token | MLA + indexer | decode 的 indexer 仍 $O(n)$ |
 | CSA | V4（2026.06） | 存的条目数 ÷4 | ~176 B/层（含 indexer key） | top-1024 块 + 128 滑窗 | K=V 单头 MQA | 压缩丢细节 |
 | HCA | V4（2026.06） | 存的条目数 ÷128 | 4.5 B/层 | 全部 $n/128$ 条 + 128 滑窗 | 同上，无 indexer | 分辨率低，只能粗读 |
 | CSA2 | V4.1-Flash（2026.09） | 层数 × 精度（FP4） | 890 B（全部层） | top-512 块 + 128 滑窗 | 跨层共享 KV/索引 | 34/38 层读共享 KV，不自己生成 |
@@ -135,7 +151,7 @@ V4 的 40 多层每层都自己压一份 KV、自己跑一遍 indexer，可这�
 
 - 「DeepSeek 从 V1 就用 MLA」：V1 是 MHA 和 GQA，MLA 从 V2 开始。
 - 「MLA 缓存展开后的 K、V」：只有 HF 参考实现这么做，官方推理代码缓存的是 576 维 latent。
-- 「MLA、DSA 都省 FLOPs，也都省 cache」：MLA 省显存不省计算，DSA 省计算不省显存。
+- 「MLA、DSA 都省 FLOPs，也都省 cache」：MLA 主要省缓存与访存，不保证减少计算；DSA 限制主注意力的计算范围，但不缩短主 KV cache。
 - 「CSA 的 K、V 是分开的两条」：K = V，是同一条 512 维向量。
 - 「CSA2 是 CSA 的小改版」：它改了层间共享、编码器与解码器的分工（CED）和存储精度，是架构级的改动。
 

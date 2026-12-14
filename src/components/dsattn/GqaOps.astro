@@ -47,13 +47,13 @@ const frames: OpFrame[] = [
     facts: ['假想 MHA：3 MiB / token'], show: [...base, 'kp0', 'vp0', 'cache0', 'core0'], items: 0, cache: '假想 MHA：每 token 每层 32 KiB，95 层约 3 MiB' },
   { title: 'k_proj、v_proj 只出 8 组', caption: 'GQA 是 Google 在 2023 年提出的，DeepSeek 在 67B 上采用。K、V 的头数从 64 砍到 8，cache 和每步读的字节都除以 8；可是 64 个 query 头要和 64 份 K 打分，头数对不上了。',
     facts: ['KV 头：64 → 8'], show: [...base, 'kp1', 'vp1', 'cache1', 'core0'], chg: ['kp1', 'vp1', 'cache1'], items: 2, cur: [0, 1], cache: '每 token 每层 4 KiB，95 层 380 KiB' },
-  { title: '读出后 repeat_kv 复制', caption: '读出 cache 以后，repeat_kv 把 8 组 K、V expand 成 64 份再算分，同组的 8 个 query 头读同一份。这只是逻辑上的复制，cache 里始终只有 8 组。',
+  { title: '读出后 repeat_kv 复制', caption: '读出 cache 以后，repeat_kv 用 expand 和 reshape 把 8 组 K、V 匹配到 64 个 query 头。同组 8 个头共用一组 KV；临时张量是否物化取决于实现，持久 cache 始终只有 8 组。',
     facts: ['380 KiB / token（95 层）'], show: [...base, 'kp1', 'vp1', 'cache1', 'rep', 'core1'], add: ['rep'], chg: ['core1'], items: 3, cur: [2], cache: '每 token 每层 4 KiB，95 层 380 KiB' },
 ];
 const items: OpItem[] = [
   { k: 'chg', t: 'k_proj、v_proj：64 个头 → 8 组' },
   { k: 'chg', t: 'KV cache：$[t, 64, 128]$ → $[t, 8, 128]$' },
-  { k: 'add', t: 'repeat_kv：读出后 expand 成 64 份，不占显存' },
+  { k: 'add', t: 'repeat_kv：读出后匹配 64 个 query 头，持久 cache 仍为 8 组' },
 ];
 ---
 

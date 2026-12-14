@@ -23,7 +23,7 @@ const nodes: OpNode[] = [
   { id: 'iqk', x: L3, y: 64, w: W, t: 'indexer 投影', s: 'key 也每 4 个 token 一条', kind: 'idx' },
   { id: 'icache', x: L3, y: 118, w: W, t: 'indexer key cache', s: '$[t/4,\\ 128]$', kind: 'cache' },
   { id: 'iscore', x: L3, y: 172, w: W, h: 48, t: '打分', s: '$\\sum_j w_j\\, \\mathrm{ReLU}(q^I_j \\cdot k^I_s)$', kind: 'idx' },
-  { id: 'topk', x: L3, y: 240, w: W, t: 'top-1024 → 取出', s: '= 4096 个 token', kind: 'idx' },
+  { id: 'topk', x: L3, y: 240, w: W, t: 'top-1024 → 取出', s: '1024 个压缩条目', kind: 'idx' },
   { id: 'core0', x: L1, y: 306, w: W3, h: 48, t: '注意力：滑窗 128 条 + 选中的 1024 条', s: '进同一个 softmax，分母另加 sink', kind: 'core' },
   { id: 'core2', x: L1, y: 306, w: W3, h: 48, t: '注意力：滑窗 128 条 + 全部 t/128 条', s: '进同一个 softmax，分母另加 sink；1M 时 8320 条', kind: 'core' },
   { id: 'irope', x: L1, y: 380, w: W, t: '反旋转', s: '输出末 64 维乘 $R_{-t}$', kind: 'q' },
@@ -33,7 +33,7 @@ const nodes: OpNode[] = [
 const edges: OpEdge[] = [
   { from: 'in', to: 'qa' }, { from: 'qa', to: 'qb' }, { from: 'qb', to: 'qrope' },
   { from: 'qrope', to: 'core0', d: 'M84 212 V 304' }, { from: 'qrope', to: 'core2', d: 'M84 212 V 304' },
-  { from: 'in', to: 'kv' }, { from: 'kv', to: 'comp4' }, { from: 'kv', to: 'comp128' },
+  { from: 'in', to: 'kv' }, { from: 'in', to: 'comp4', d: 'M324 28 H332 V138 H326' }, { from: 'in', to: 'comp128', d: 'M324 28 H332 V138 H326' },
   { from: 'comp4', to: 'cache4' }, { from: 'comp128', to: 'cache128' },
   { from: 'kv', to: 'swa', d: 'M176 92 H 168 V 260 H 174' },
   { from: 'swa', to: 'core0', d: 'M232 280 V 304' }, { from: 'swa', to: 'core2', d: 'M232 280 V 304' },
