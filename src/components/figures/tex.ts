@@ -48,11 +48,14 @@ export function mathSvg(src: string): MathSvg {
   const hit = mathCache.get(src);
   if (hit) return hit;
   const node = mjDoc.convert(src, { display: false });
-  const out = adaptor.outerHTML(node);
-  const m = out.match(/<svg\b[^>]*\bviewBox="([^"]+)"[^>]*>([\s\S]*?)<\/svg>/);
-  if (!m) throw new Error(`MathJax 没有产出 SVG：${src}`);
-  const vb = m[1].trim().split(/\s+/).map(Number) as [number, number, number, number];
-  const res = { inner: m[2], vb };
+  // Stretchy accents/braces may contain nested <svg> elements. Reading the
+  // actual root preserves them; a regex ending at the first </svg> truncates
+  // the formula and makes the browser nest the rest of the diagram inside it.
+  const svg = adaptor.tags(node, 'svg')[0];
+  const viewBox = svg && adaptor.getAttribute(svg, 'viewBox');
+  if (!svg || !viewBox) throw new Error(`MathJax 没有产出 SVG：${src}`);
+  const vb = viewBox.trim().split(/\s+/).map(Number) as [number, number, number, number];
+  const res = { inner: adaptor.innerHTML(svg), vb };
   mathCache.set(src, res);
   return res;
 }

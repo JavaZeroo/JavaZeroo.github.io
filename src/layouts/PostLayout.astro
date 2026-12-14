@@ -170,7 +170,7 @@ const showLede = !!description && !(post.body ?? '').includes(description.replac
       close.focus();
     };
 
-    document.querySelectorAll<HTMLElement>('.prose figure').forEach((fig) => {
+    document.querySelectorAll<HTMLElement>('.prose figure:not([data-no-zoom])').forEach((fig) => {
       if (!fig.querySelector('svg, img')) return;
       const btn = document.createElement('button');
       btn.type = 'button';
