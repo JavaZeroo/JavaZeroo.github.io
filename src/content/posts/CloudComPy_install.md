@@ -15,25 +15,25 @@ tags:
 ## Installing, testing and using a CloudComPy binary on Linux, with conda
 
 :::note{type="danger"}
-🚫 建议切换SHELL为bash
-🚫 我在zsh上安装失败，切换bash成功
+🚫 建议把 shell 切换成 bash
+🚫 我在 zsh 上安装失败，切换到 bash 后成功
 :::
 
-先下载 *CloudComPy_Conda39_Linux64_-date-.tgz* [here](https://www.simulation.openfields.fr/index.php/download-binaries)
+先从[这里](https://www.simulation.openfields.fr/index.php/download-binaries)下载 *CloudComPy_Conda39_Linux64_-date-.tgz*
 
-GLIBC版本需要``2.29``以上。
+GLIBC 版本需要在 ``2.29`` 以上。
 
-检查GLIBC版本:
+检查 GLIBC 版本：
 ```
 ldd --version
 ```
 
-必须先更新conda
+必须先更新 conda
 ```
 conda update -y -n base -c defaults conda
 ```
 
-新建一个conda环境
+新建一个 conda 环境
 ```
 conda create --name CloudComPy39 python=3.9
 ```
@@ -47,40 +47,40 @@ conda install "boost=1.72" "cgal=5.0" cmake ffmpeg "gdal=3.3" jupyterlab "matplo
 ```
 
 :::note{type="info"}
-如果遇到``Solving environment: failed with initial frozen solve. Retrying with flexible solve.``
-可以尝试重新新建一个conda环境
+如果遇到 ``Solving environment: failed with initial frozen solve. Retrying with flexible solve.``，
+可以尝试重新建一个 conda 环境
 :::
 
 
-### 如何使用:
+### 如何使用
 
-不能用``conda activate <env>``需要使用 ``CloudComPy39/bin/condaCloud.sh`` 替代
+不能用 ``conda activate <env>`` 激活环境，要用 ``CloudComPy39/bin/condaCloud.sh`` 代替。
 
-将``<path install>``替换成你的CloudComPy39的目录
+把 ``<path install>`` 换成你的 CloudComPy39 目录：
 ```
 . <path install>/bin/condaCloud.sh activate CloudComPy39
 ```
 
-**Remark**: 可能需要安装 libomp.so.5:
+**注意**：可能需要安装 libomp.so.5：
 ```
 sudo apt-get install libomp5
 
 ```
 
-测试所有项目（大约需要2分钟）:
+运行全部测试（大约需要 2 分钟）：
 ```
 . <path install>/bin/condaCloud.sh activate CloudComPy39
 cd  <path install>/doc/PythonAPI_test
 ctest
 ```
 
-测试会输出到这里: ``${HOME}/CloudComPy/Data``
+测试结果会输出到：``${HOME}/CloudComPy/Data``
 
-### 在vscode上编辑
+### 在 VS Code 里编辑
 
-如果直接打开在vscode的话就无法``import cloudComPy``
+如果直接用 VS Code 打开，就无法 ``import cloudComPy``。
 
-**正确的做法是**
+**正确的做法是先激活环境，再从同一个终端启动 VS Code：**
 ```
 . <path install>/bin/condaCloud.sh activate CloudComPy39
 code -g <folder to edit>
@@ -92,14 +92,14 @@ code -g <folder to edit>
 
 # 一些小细节
 
-## 读取CloudComPy的点云数据
+## 读取 CloudComPy 的点云数据
 
-和open3d不太一样，读取点云数据有两种选择
+和 Open3D 不太一样，读取点云数据有两种方式：
 
-1. 需要去修改点云的位置时用``toNpArray() ``
+1. 需要修改点云的位置时，用 ``toNpArray()``
 
-2. 复制出点云的点时用``toNpArrayCopy()``
+2. 只需要复制出点云的点时，用 ``toNpArrayCopy()``
 
-## 给CloudComPy点云上色
+## 给 CloudComPy 点云上色
 
-当前版本(2.12)好像存在一些问题，建议转成open3d的数据类型后再添加颜色🤨
+当前版本（2.12）好像有些问题，建议先转成 Open3D 的数据类型，再添加颜色🤨

@@ -17,15 +17,15 @@ draft: false
 import V41ArchDiagram from '../../components/v41/V41ArchDiagram.astro';
 import V41LayerStrip from '../../components/v41/V41LayerStrip.astro';
 
-这个连载配合 [DeepSeek-V4.1-Flash 技术报告](https://arxiv.org/abs/2609.19969)的 §2 "Architecture" 一起读。V4.1 是在 DeepSeek-V4 上改出来的，所以它也是 [DeepSeek-V4 连载](/2026/09/05/deepseek-v4-00-overview/)的续篇：V4 讲过的模块这里只引用，篇幅都留给这一代的改动。开篇不进细节，只做四件事：说清这一代要解决什么问题，把整个模型画成一张图，把层数、维度和参数量对上，告诉你后面每一篇在图上的哪个位置。
+这个连载配合 [DeepSeek-V4.1-Flash 技术报告](https://arxiv.org/abs/2609.19969)的 §2 "Architecture" 一起读。V4.1 是在 DeepSeek-V4 上改出来的，所以它也是 [DeepSeek-V4 连载](/2026/09/05/deepseek-v4-00-overview/)的续篇：V4 讲过的模块这里只引用，篇幅都留给这一代的改动。开篇不进细节，只做四件事：说清这一代要解决什么问题，把整个模型画成一张图，把层数、维度和参数量对上，标出后面每一篇讲的是图上哪一块。
 
-## 三句话版本
+## 用几句话概括 DeepSeek-V4.1-Flash
 
 DeepSeek-V4.1-Flash 只有一个模型：主干 **552B** 参数，**40 层**，上下文 **1M**，能读图像。另有 196B 参数放在两张 Engram 查找表里。
 
 它有两个激活参数量：**prefill 时每 token 8B，decode 时 16B**。prefill 指把 prompt 读进去、建好缓存的阶段，decode 指逐个生成 token 的阶段。两个数不一样，是因为 prompt 里的 token 只需要算前 20 层。
 
-论文的标题是 "Pushing the Limits of KV Cache Compression"。和 V4-Flash 比，同样长度的上下文，显存里的 KV cache 是 1/4，磁盘上的 KV cache 是 1/8。
+论文的标题是 "Pushing the Limits of KV Cache Compression"。同样长度的上下文，V4.1-Flash 显存里的 KV cache 只有 V4-Flash 的 1/4，磁盘上的只有 1/8。
 
 结构上的改动按论文 §2 的顺序排：
 
@@ -52,9 +52,9 @@ DeepSeek-V4.1-Flash 只有一个模型：主干 **552B** 参数，**40 层**，�
 
 这两个分支在 [V4 连载的第 1 – 3 篇](/2026/09/05/deepseek-v4-01-kv-compression/)里讲过。论文把 V4 概括成一句话：一个靠滑窗做局部处理的主干，外加一份压缩过的全局上下文。V4.1 的思路是**滑窗分支基本不动，只简化全局分支**。
 
-全局分支的 KV cache 论文叫 global KV，本连载写作**全局 KV**。它由两部分组成：注意力真正读的 **main KV**，和 indexer 打分用的 **indexer K**。全局 KV 随上下文长度线性增长，滑窗 KV 每层固定 128 条。上下文一长，占地方的就是全局 KV。
+全局分支的 KV cache 论文叫 global KV，本连载写作**全局 KV**。它由两部分组成：注意力真正读的 **main KV**，和 indexer 打分用的 **indexer K**。全局 KV 随上下文长度线性增长，滑窗 KV 每层固定 128 条。上下文一长，占空间的主要是全局 KV。
 
-agent 场景下，这份缓存在三个地方花钱。
+agent 场景下，这份缓存在三个地方带来成本。
 
 **第一处是显存。** 生成时全局 KV 必须整份放在 GPU 显存里。V4-Flash 每个 token 的全局 KV 是 3514 字节，1M 上下文就是 3.4 GiB。一台机器能同时服务多少个长会话，由这个数决定。
 
@@ -70,9 +70,9 @@ V4.1 对这三处各有对策：
 | 磁盘上的 persistent KV | 全局 KV + 滑窗 KV | 约 **1/8**，只存全局 KV | 上一行，再加 SWA Bounded Replay | 第 8 篇 |
 | prefill 每 token 激活参数 | 13B，过全部 43 层 | **8B**，过 20 层 | CED | 第 1 篇 |
 
-1/8 是两个因子相乘：全局 KV 自己缩到 1/4，滑窗 KV 不再进磁盘又省掉将近一半。
+1/8 是两个因子相乘：全局 KV 自己缩到 1/4，滑窗 KV 不再存盘，又省掉将近一半。
 
-生成一个 token 的计算量也几乎不随上下文变长。论文 Figure 2 给的数字是：上下文从 4K 增加到 1M，长了 256 倍，V4.1-Flash 单 token 的 decode FLOPs 只增加 1/4。
+生成一个 token 的计算量也几乎不随上下文变长而增加。论文 Figure 2 给的数字是：上下文从 4K 增加到 1M，长了 256 倍，V4.1-Flash 单 token 的 decode FLOPs 只增加 1/4。
 
 ## 总图
 
@@ -83,7 +83,7 @@ V4.1 对这三处各有对策：
 怎么读这张图：
 
 - **中间是 4 条残差流。** 这是 V4 的 mHC，V4.1 保留了它。每个子层前面有一个读算子 $A$，后面有一个写算子 $C$ 和一个混合矩阵 $B$。V4.1 改的是时序：读算子用的权重由上一个子层提前算好。这就是 Single-Pass mHC，[V4 的第 4 篇](/2026/09/05/deepseek-v4-04-mhc/)讲了没改的部分。
-- **一条横线把 40 层分成两半。** 第 0 – 19 层是 encoder，第 20 – 39 层是 decoder。线上的方块 $H_{20}$ 是 encoder 的最终输出，也就是第 20 层的输入。这里的 encoder 不是 BERT 那种双向的 encoder：40 层全部是因果的，层与层之间只靠残差流相连，没有 cross-attention。两个名字只说明一件事，即全局 KV 是谁生成的。
+- **一条横线把 40 层分成两半。** 第 0 – 19 层是 encoder，第 20 – 39 层是 decoder。线上的方块 $H_{20}$ 是 encoder 的最终输出，也就是第 20 层的输入。这里的 encoder 不是 BERT 那种双向的 encoder：40 层全部是因果的，层与层之间只靠残差流相连，没有 cross-attention。这两个名字只表示全局 KV 由哪一半的层生成。
 - **右侧是两个共享池。** 这是 CSA2 的核心。「共享池」是本连载的叫法，论文没有给它起名字，官方代码里对应的类是 `SharedAttentionRuntime`。V4 每一层都自己压缩一份 KV。V4.1 只有 4 层这样做，论文叫 **Full** 模式，图上是往池里画实线箭头的那几行。其余的层从池里读。
 - **读的方式有两种。** **Reuse** 模式连「读哪 512 条」都用现成的，40 层里有 30 层是这种。**Reindex** 模式共用 KV，但用自己的 indexer query 重新选一次 512 条，共 4 层，全在 decoder。
 - **encoder 的池每组一份，decoder 的池只有一份。** encoder 的 18 层分 3 组，每组第一层是 Full。decoder 的 20 层共用第 20 层写入的那一份，而第 20 层的输入正是 $H_{20}$。所以一个 prompt token 算到横线就能把 decoder 的全局 KV 建好，后 20 层不用为它跑。
@@ -214,7 +214,7 @@ config.json 里值得先记住的字段，后面每一篇都会用到：
 
 全局 KV 和「读哪 512 条」都从共享池拿。64 个 query 头对着 128 条滑窗 KV 加 512 条全局 KV 做一次注意力，共 640 条。每个头另有一个可学习的 attention sink。输出的 64 维 RoPE 位做反旋转。这一段和 V4 相同，见 [V4 的第 3 篇](/2026/09/05/deepseek-v4-03-hybrid-attention/)。
 
-**Full 层多做的事。** 第 20 层把输入投影成 512 维，过 RMSNorm，这就是 main KV 的一条。再把它投影到 128 维，得到 indexer K。两者都按 FP4 写进 decoder 的共享池。然后 indexer 给所有看得见的条目打分：32 个头、每头 128 维的 indexer query 和 indexer K 做点积，过 ReLU，按头加权求和。分数最高的 512 条的位置写进共享池。第 20 层还要建候选池：每 8 个位置算一块，块的分数取块内最高分，留下分数最高的 2048 块。encoder 的 Full 层多一步压缩：每 2 个 token 的 512 维向量按由输入算出的逐通道 softmax 权重加权求和，合成一条。
+**Full 层多做的事。** 第 20 层把输入投影成 512 维，过 RMSNorm，这就是 main KV 的一条。再把它投影到 128 维，得到 indexer K。两者都按 FP4 写进 decoder 的共享池。然后 indexer 给所有看得见的条目打分：32 个头、每头 128 维的 indexer query 和 indexer K 做点积，过 ReLU，按头加权求和。分数最高的 512 条的位置写进共享池。第 20 层还要建候选池：每 8 个位置算一块，块的分数取块内最高分，留下分数最高的 2048 块。encoder 的 Full 层多一步压缩：每 2 个 token 的 512 维向量加权求和，合成一条。权重是由输入算出的逐通道 softmax。
 
 **Reindex 层多做的事。** 只算自己的 indexer query，和共享池里的 indexer K 打分，范围限制在候选池的 16384 个位置里，选出新的 512 条，覆盖共享池里的索引。
 
@@ -255,7 +255,7 @@ prompt 里的一个 token，同样从 embedding 开始，过第 0 – 19 层，�
 
 注意力每层的 127M 是这样来的：query 的两个矩阵 5120 × 1280 和 1280 × 32768，共 48.5M；滑窗 KV 的投影 5120 × 512，2.6M；输出投影的两个矩阵 8 × 4096 × 1024 和 8192 × 5120，共 75.5M。
 
-两个激活参数量也能算出来。下面的拆法是我的估算，论文只给了 8B 和 16B 两个结果，没有给统计的范围；算不算 embedding 和 LM head 是这里的关键假设。一个 token 在一层里用到 6 个 routed expert 加 1 个 shared expert，再加这一层的注意力：
+两个激活参数量也能算出来。下面的拆法是我的估算。论文只给了 8B 和 16B 两个结果，没有说统计了哪些参数，算不算 embedding 和 LM head 是这里的关键假设。一个 token 在一层里用到 6 个 routed expert 加 1 个 shared expert，再加这一层的注意力：
 
 $$
 7 \times 35.4\text{M} + 127\text{M} \approx 374\text{M}.

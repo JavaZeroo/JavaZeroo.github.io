@@ -11,77 +11,77 @@ tags:
 最近刚刚重装了系统，记录一下美化的过程
 ## PowerShell 7 安装
 
-在这里面下载最新的PowerShell安装文件，建议使用``.msi``文件
+在下面这个页面下载最新的 PowerShell 安装文件，建议用 ``.msi`` 文件
 ```
 https://docs.microsoft.com/en-us/powershell/scripting/install/installing-powershell-on-windows?view=powershell-7.2#installing-the-msi-package
 ```
-下载完之后，一路下一步就行
+下载完之后，一路点“下一步”就行
 
 :::note{type="info"}
-⚠️这里建议安装的时候，将PowerShell加入到Windows Terminal中。避免后面手动添加
+⚠️建议在安装时勾选把 PowerShell 加入 Windows Terminal，省得后面手动添加。
 :::
 
-## ohmyposh安装
+## oh-my-posh 安装
 
-官方教程: [点这里](https://ohmyposh.dev/docs/installation/windows)
+官方教程：[点这里](https://ohmyposh.dev/docs/installation/windows)
 
-这里我就直接用wget了
+这里我就直接用 wget 了
 
 ```
 https://ohmyposh.dev/docs/installation/windows
 ```
 
-然后要安装Nerd类型的字体(就是一种将一部分字符变成好看的符号的字体🥰)
+然后要安装 Nerd Font 字体（一种把部分字符替换成好看图标的字体🥰）
 
 :::note{type="info"}
-官方是用ohmyposh内置的安装方法。其实我更推荐下载字体文件下来双击安装。这样更熟悉一点。(拒绝离开舒适区🙅🏻)
+官方用的是 oh-my-posh 内置的安装方法。我更推荐把字体文件下载下来双击安装，这样更熟悉一点。（拒绝离开舒适区🙅🏻）
 :::
 
-当然，安装完字体后需要在Windows Terminal上设置一下
+当然，装完字体后还需要在 Windows Terminal 里设置一下
 [设置位置](../../assets/images/PowerShell美化/terminal.jpg)
 
 ## 马上就好了！
-现在一切准备就绪，只需要稍微设置一下PowerShell就行了
+现在一切准备就绪，只需要稍微设置一下 PowerShell 就行了
 
 输入：
 ```
 notepad $PROFILE
 ```
 
-把下面这行复制进去，**保存!**
-最后复制这个！就行了！
+把下面这行复制进去，**保存！**
+最后运行下面这条命令，就行了！
 ``
 . $PROFILE
 ``
 
-> 这里说个题外话😁，其实就是设置Shell的配置
-> 用过linux可能比较熟悉
+> 这里说个题外话😁，这一步其实就是在修改 Shell 的配置文件。
+> 用过 Linux 的话可能比较熟悉：
 > ```
 > vim ~/.bashrc
 > source ~/.bashrc
 > ```
-> 其实是一一对应的，原理都差不多
+> 两边的命令是一一对应的，原理都差不多
 
-## 主题！(当然你可以不弄)
+## 主题！（当然你也可以不弄）
 
-这里你可以用下面这个指令看到所有的预设主题
+用下面这条命令可以看到所有预设主题
 ```
 Get-PoshThemes
 ```
 
-选一个你喜欢的，比如说``jandedobbeleer``
-那么你就可以输入下面这个指令换成这个主题：
+选一个你喜欢的，比如 ``jandedobbeleer``，
+然后输入下面这条命令换成这个主题：
 ```
 oh-my-posh init pwsh --config ~/.jandedobbeleer.omp.json | Invoke-Expression
 ```
 :::note{type="info"}
-其实可以看出来``~/.jandedobbeleer.omp.json`` 这个就是``jandedobbeleer``对应的json文件，所有主题都是以json文件储存的。
+可以看出来，``~/.jandedobbeleer.omp.json`` 就是 ``jandedobbeleer`` 对应的 JSON 文件，所有主题都以 JSON 文件的形式存储。
 :::
 
-其实你可以自己创建一个主题，这里是[官方教程](https://ohmyposh.dev/docs/configuration/overview)，事实上他包括很多插件，eg. Spotiy；
+你也可以自己创建一个主题，这里是[官方教程](https://ohmyposh.dev/docs/configuration/overview)。oh-my-posh 支持很多插件，比如 Spotify。
 
-这里给出我自己的json
-你只需要复制以下代码，并且创建一个json文件。然后把上面的``~/.jandedobbeleer.omp.json``换成你的json文件就行;
+下面是我自己的 JSON。
+你只需要新建一个 JSON 文件，把下面的代码复制进去，再把上面命令里的 ``~/.jandedobbeleer.omp.json`` 换成你的 JSON 文件就行。
 ```
 {
   "$schema": "https://raw.githubusercontent.com/JanDeDobbeleer/oh-my-posh/main/themes/schema.json",

@@ -2,7 +2,7 @@
 title: "DeepSeek 注意力结构对比：MHA、GQA、MLA、DSA、CSA、HCA、CSA2"
 pubDate: 2026-09-23 11:20:00
 updatedDate: 2026-11-12 12:00:00
-description: "用内嵌 SVG 的向量条、矩阵格子和连线讲清七种注意力结构：看见 query 与 key 的配对、score 的形成、权重汇总，以及缓存如何共享和压缩。"
+description: "用内嵌 SVG 的向量条、矩阵格子和连线讲清七种注意力结构：query 与 key 怎样配对、score 怎样形成、权重怎样汇总，以及缓存怎样共享和压缩。"
 categories:
   - "📝学习"
 tags:
@@ -24,7 +24,7 @@ DeepSeek 从 2024 年初的 V1 到 2026 年 9 月的 V4.1-Flash，注意力结�
 
 结构按论文的数学定义展开，具体维度和归一化位置与 `deepseek-ai` 官方推理代码、`config.json` 对齐。CSA、HCA 的完整推导在 [DeepSeek-V4 连载](/2026/09/05/deepseek-v4-01-kv-compression/)的第 1–3 篇，CSA2 在 [V4.1 连载第 2 篇](/2026/10/02/deepseek-v41-02-csa2/)。
 
-**读图约定：**一条横向格子表示向量；历史缓存画成多行，每行对应一个位置，横向是特征。点积把一对向量汇成一个数，加权求和则把多行汇成一行。维度以旁边的 shape 标签为准，格子数量和条高只作示意，不代表模型的实际激活值。图中固定一个 batch 样本和当前 token，$N$ 是含当前 token 的可见历史长度；放大单个头的图会注明。虚线框表示缓存，残差与 FFN 在图外。
+**读图约定：** 一条横向格子表示向量；历史缓存画成多行，每行对应一个位置，横向是特征。点积把一对向量汇成一个数，加权求和则把多行汇成一行。维度以旁边的 shape 标签为准，格子数量和条高只作示意，不代表模型的实际激活值。图中固定一个 batch 样本和当前 token，$N$ 是含当前 token 的可见历史长度；放大单个头的图会注明。虚线框表示缓存，残差与 FFN 在图外。
 
 ## 注意力的开销由五个量决定
 
@@ -58,17 +58,17 @@ decode 卡在显存带宽上，cache 的大小和每一步读的字节都正比�
 
 <AttentionFigure kind="gqa" />
 
-代价是 KV 侧只剩 8 组，表达能力下降。GQA 论文的消融显示质量损失远小于省下的 8 倍开销。常见的误解是持久 cache 会因为 `repeat_kv` 变大；实际 cache 始终只有 8 组，读出后的 `expand` / `reshape` 是否产生临时副本取决于实现。
+代价是 KV 侧只剩 8 组，表达能力下降。GQA 论文的消融显示，和省下的 8 倍开销相比，质量损失很小。常见的误解是持久 cache 会因为 `repeat_kv` 变大；实际 cache 始终只有 8 组，读出后的 `expand` / `reshape` 是否产生临时副本取决于实现。
 
 ## MLA（DeepSeek-V2 / V3）：砍每条的维度
 
-GQA 还在按组存完整的 K 和 V，组数再少，每组也是 $2 \times 128$ 个数。MLA 让每个头的内容 Key 和 Value 都由同一条 512 维 latent 线性生成；位置则由另一条 64 维 Key 承担。先看这些向量怎样生成、怎样打分，再看为什么可以只缓存 latent。
+GQA 还在按组存完整的 K 和 V，组数再少，每组也是 $2 \times 128$ 个数。MLA 让每个头的内容 key 和 value 都由同一条 512 维 latent 线性生成；位置则由另一条 64 维 key 承担。先看这些向量怎样生成、怎样打分，再看为什么可以只缓存 latent。
 
-**Query 从哪里来。**以 V3 为例，$h_t$ 先经过低秩投影得到 $\widetilde c_t^Q\in\mathbb R^{1536}$，再做 RMSNorm，得到共享表示 $c_t^Q$。每个头从它生成一个 128 维内容 query 和一个 64 维位置 query。
+**query 从哪里来。** 以 V3 为例，$h_t$ 先经过低秩投影得到 $\widetilde c_t^Q\in\mathbb R^{1536}$，再做 RMSNorm，得到共享表示 $c_t^Q$。每个头从它生成一个 128 维内容 query 和一个 64 维位置 query。
 
 <AttentionFigure kind="mla-query" />
 
-RMSNorm 放在这里，是对两个分支的**共同输入**调整尺度：除以这 1536 个分量的均方根，再乘可学习的逐分量系数。它不改变维度，也不负责拆分。图中保留的是 V3 的归一化位置；“要分成两支”本身并不要求先做 RMSNorm，也不能把这个非线性算子任意移到投影后面并认为等价。
+RMSNorm 放在这里，是对两个分支的**共同输入**调整尺度：除以这 1536 个分量的均方根，再乘可学习的逐分量系数。它不改变维度，也不负责拆分。图中保留的是 V3 的归一化位置。要分成两个分支，并不要求先做 RMSNorm；反过来，也不能把这个非线性算子随意挪到投影后面，还认为结果等价。
 
 对照实现时最容易混淆的是名字：`wq_a` 对应 $W^{DQ}$，其输出还不是某个头的 query；代码变量 `qr` 对应归一化后的 $c_t^Q$，**不是**数学里的位置 query $q_{t,i}^R$。`wq_b` 把所有头的内容与位置投影合在一次矩阵乘法中。对其中一个头，这等价于：
 
@@ -79,13 +79,13 @@ $$
 \qquad q_{t,i}^{R}=R_t\widetilde q_{t,i}^{R}.
 $$
 
-因此 `split` 是取出投影结果中已经对应这两个分支的行；不是把 1536 维 latent 直接截成两段。128 个头合起来，投影输出是 $128\times(128+64)=24576$ 维。数学分支见 [V2 论文 §2.1](https://arxiv.org/html/2405.04434v5#S2.SS1)，这里的 RMSNorm 顺序与 [V3 官方推理实现](https://github.com/deepseek-ai/DeepSeek-V3/blob/main/inference/model.py) 对齐。
+因此 `split` 取的是投影结果里分别对应两个分支的行，而不是把 1536 维 latent 直接截成两段。128 个头合起来，投影输出是 $128\times(128+64)=24576$ 维。数学分支见 [V2 论文 §2.1](https://arxiv.org/html/2405.04434v5#S2.SS1)，这里的 RMSNorm 顺序与 [V3 官方推理实现](https://github.com/deepseek-ai/DeepSeek-V3/blob/main/inference/model.py) 对齐。
 
-**Score 怎样得到。**对一个历史位置 $j$，内容 query 与内容 Key 点积，得到一个标量；位置 query 与共享的位置 Key 点积，再得到一个标量。将两个标量相加并缩放，才得到 $s_{t,i,j}$。遍历 $N$ 个位置就得到长度为 $N$ 的 score 向量，softmax 沿这个位置轴归一化。
+**score 怎样得到。** 对一个历史位置 $j$，内容 query 与内容 key 点积，得到一个标量；位置 query 与共享的位置 key 点积，再得到一个标量。两个标量相加再缩放，才得到 $s_{t,i,j}$。遍历 $N$ 个位置就得到长度为 $N$ 的 score 向量，softmax 沿这个位置轴归一化。
 
 <AttentionFigure kind="mla" />
 
-**为什么要把内容和位置分开。**内容 Key 满足 $k_{j,i}^C=W_i^{UK}c_j^{KV}$，它的上投影是与位置无关的固定线性映射，所以可以把矩阵乘法移到当前 query 一侧。若把 RoPE 插进内容 Key，上投影与历史位置的旋转就会耦合，不能再用同一个变换后的 query 直接和所有 latent 点积。因此 MLA 让独立的位置分支承担 RoPE。
+**为什么要把内容和位置分开。** 内容 key 满足 $k_{j,i}^C=W_i^{UK}c_j^{KV}$，它的上投影是与位置无关的固定线性映射，所以可以把矩阵乘法移到当前 query 一侧。若把 RoPE 插进内容 key，上投影就会和历史位置的旋转绑在一起，不能再用同一个变换后的 query 直接和所有 latent 点积。因此 MLA 让独立的位置分支承担 RoPE。
 
 <AttentionFigure kind="mla-absorb" />
 
@@ -101,7 +101,7 @@ MLA 解决了存储，没解决计算：1M 上下文下，每个 query 仍要对
 
 这里要分清结构和参考实现：`model.py` 的 decode 分支先算全部 $N$ 个分数，再用 top-k 下标生成 mask。真正把主注意力工作量缩到 $M = \min(2048,N)$，需要稀疏内核只读取这些条目；mask 本身不会自动省去已经完成的全量点积。
 
-代价是 indexer 本身仍随长度线性增长，1M 时每层约 16.4 GFLOP，只是用 FP8、常数小。DSA 省计算不省显存，和 MLA 正好互补。
+代价是 indexer 本身仍随长度线性增长，1M 时每层约 16.4 GFLOP，只是它用 FP8，常数小。DSA 省计算不省显存，和 MLA 正好互补。
 
 ## CSA（DeepSeek-V4）：先压缩，再在压缩条目上检索
 

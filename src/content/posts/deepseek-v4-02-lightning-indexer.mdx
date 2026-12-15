@@ -24,9 +24,9 @@ import CsaCell from '../../components/v4/CsaCell.astro';
 
 ## 为什么压缩之后还要选
 
-CSA 把条目数除以了 4，但 1M 上下文下仍有 $2^{18} = 262144$ 条。128 个 query 头对 26 万条 512 维向量做注意力，每 token 每层 $2 \times 128 \times 262144 \times 512 \approx 34$ GFLOP，61 层的一半是 CSA，光注意力就 1 TFLOP 一个 token。HCA 靠 128 倍的压缩率把条目压到 8192 条，能全看；CSA 要保留细粒度，只能选。
+CSA 把条目数除以了 4，但 1M 上下文下仍有 $2^{18} = 262144$ 条。128 个 query 头对 26 万条 512 维向量做注意力，每 token 每层 $2 \times 128 \times 262144 \times 512 \approx 34$ GFLOP，61 层里一半是 CSA，一个 token 光注意力就要 1 TFLOP。HCA 靠 128 倍的压缩率把条目压到 8192 条，可以全部参与注意力；CSA 要保留细粒度，只能选。
 
-选的原则和 DSA 一样：用一个便宜的打分器给每对 (query, 条目) 算一个分数，只对 top-$k$ 做真正的注意力。便宜到什么程度决定了它能不能用：打分器本身是 $O(n)$ 每 query，要比主注意力低一到两个数量级才划算。
+选的原则和 DSA 一样：用一个便宜的打分器给每对 (query, 条目) 算一个分数，只对 top-$k$ 做真正的注意力。打分器够不够便宜，决定了这个办法能不能用：对每个 query，打分器的开销是 $O(n)$，要比主注意力低一到两个数量级才划算。
 
 ## DSA 复习：lightning indexer 长什么样
 
@@ -42,7 +42,7 @@ $$
 - **key 只有一份，所有头共享。** 和主注意力的 MQA 一样，indexer 的 $\mathbf{k}^I_s$ 不分头，缓存每 token 128 个数。
 - **ReLU 而不是 exp。** 论文说是为了吞吐。ReLU 让负内积直接归零、不需要跨条目的归一化，每个分数可以独立算，也不需要维护 max 和 sum。
 - **头之间用 $w^I_{t,j}$ 加权求和。** 权重由 query token 决定（$\mathbf{w}^I_t = \mathbf{h}_t W^w$），可以为负，相当于让 query 决定这次检索听哪几个头的。64 个头压成一个标量分数，top-$k$ 只需要在一个分数上做。
-- **FP8 / FP4。** 打分不需要精度，V3.2 用 FP8，V4 进一步到 FP4。
+- **FP8 / FP4。** 打分不需要高精度，V3.2 用 FP8，V4 进一步降到 FP4。
 
 给定 $I_{t,:}$，取 top-$k$ 的条目集合 $\mathcal{S}_t$，主注意力只算 $\mathcal{S}_t$ 里的：核心注意力的复杂度从 $O(n^2)$ 降到 $O(nk)$，indexer 仍是 $O(n^2)$ 但常数小得多。
 
@@ -57,7 +57,7 @@ V4 沿用这个框架：先用稠密注意力训 1T token（Pro 更长），在�
 
 V4 的 indexer（公式 (13) – (17)）和 V3.2 的形式相同，变的是 key 和 query 的来源。
 
-**key 是压缩块。** 上一篇的压缩算子再做一份，头维换成 $c^I = 128$，产生 $K^{\text{IComp}} \in \mathbb{R}^{n/m \times c^I}$。也就是说 indexer 有自己的 $W^{aKV}, W^{bKV}, W^{aZ}, W^{bZ}$（各 7168 × 128）和自己的位置偏置，和主注意力的压缩是两套参数、同一种算法。给每个压缩块一个 128 维的「索引 key」，缓存每 4 个 token 128 个数。
+**key 是压缩块。** 上一篇的压缩算子再做一份，头维换成 $c^I = 128$，产生 $K^{\text{IComp}} \in \mathbb{R}^{n/m \times c^I}$。也就是说 indexer 有自己的 $W^{aKV}, W^{bKV}, W^{aZ}, W^{bZ}$（各 7168 × 128）和自己的位置偏置，和主注意力的压缩是两套参数、同一种算法。每个压缩块得到一个 128 维的「索引 key」，缓存量是每 4 个 token 128 个数。
 
 **query 从共享的 latent 出来。** 公式 (13)、(14)：
 
@@ -69,7 +69,7 @@ $$
 
 $\mathbf{c}^Q_t$ 就是主注意力 query 的低秩 latent。V3.2 的论文只写 $\mathbf{q}^I$ 「由 $\mathbf{h}_t$ 得到」，V4 明确写成从 $\mathbf{c}^Q_t$ 展开（V3.2 的开源实现里其实已经是这样做的）：indexer 的 query 矩阵是 1536 × 8192 而不是 7168 × 8192，两路 query 共享底层表示。
 
-**打分和选择。** 公式 (15) – (17) 和 DSA 一样，只是 $s$ 的取值范围是压缩块编号 $s < \lfloor t/m \rfloor$，因果性以块为单位：query $t$ 只能看**已经完整压缩**的块，自己所在的块看不到。选 top-1024 个块（Flash 512），每块 4 个 token，覆盖 4096 个原始 token；V3.2 是选 2048 个 token。论文说 top-$k$ 减小是有意的，为了让短文本和中等长度上也更快。
+**打分和选择。** 公式 (15) – (17) 和 DSA 一样，只是 $s$ 的取值范围是压缩块编号 $s < \lfloor t/m \rfloor$，因果性以块为单位：query $t$ 只能看**已经完整压缩**的块，自己所在的块看不到。选 top-1024 个块（Flash 512），每块 4 个 token，覆盖 4096 个原始 token；V3.2 是选 2048 个 token。论文说减小 top-$k$ 是有意的，为的是在短文本和中等长度上也更快。
 
 <IndexerCell />
 
@@ -109,7 +109,7 @@ class Indexer(nn.Module):
 按官方代码 `Attention.forward` 的顺序：
 
 1. **query。** $\mathbf{h}_t$ (7168) → `wq_a` → 1536 → RMSNorm → `wq_b` → 128 × 512 → 逐头 RMSNorm（无权重）→ 后 64 维 RoPE。
-2. **单条 KV。** $\mathbf{h}_t$ → `wkv` → 512 → RMSNorm → 后 64 维 RoPE → 非 rope 的 448 维按 64 维一组做 FP8 量化。写入滑窗 cache（环形，128 条）。
+2. **单条 KV。** $\mathbf{h}_t$ → `wkv` → 512 → RMSNorm → 后 64 维 RoPE → 不带 RoPE 的 448 维按 64 维一组做 FP8 量化。写入滑窗 cache（环形，128 条）。
 3. **压缩。** `Compressor` 每 4 个 token 产生一条 512 维条目，写入压缩 cache。
 4. **索引。** `Indexer` 产生 top-1024 个块编号；和 128 个滑窗位置拼成一个长度 1152 的索引数组。
 5. **核心注意力。** `sparse_attn(q, kv, attn_sink, topk_idxs, scale)`：按索引从 cache 里 gather 1152 条，128 个头各做一次 softmax，分母加 sink，K 和 V 是同一份。

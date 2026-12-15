@@ -11,7 +11,7 @@ tags:
 
 ## 程序设置管理员启动
 
-右键exe文件->属性
+右键 exe 文件 -> 属性
 
 ![程序设置管理员启动](../../assets/images/管理员/软件设置.jpg)
 
@@ -20,11 +20,11 @@ tags:
 :::
 
 ## 进入注册表
-摁住<kbd>Win</kbd>+<kbd>R</kbd>，输入`regedit`打开注册表编辑器
+按下 <kbd>Win</kbd>+<kbd>R</kbd>，输入 `regedit`，打开注册表编辑器
 
 ![注册表编辑](../../assets/images/管理员/注册表编辑.png)
 
-在`Computer\HKEY_CURRENT_USER\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers`下面找到**对应的程序**，然后修改程序的数值为`RUNASINVOKER`
+在`Computer\HKEY_CURRENT_USER\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers`下找到**对应的程序**，把它的值改为 `RUNASINVOKER`
 
 ![编辑值](../../assets/images/管理员/编辑值.png)
 

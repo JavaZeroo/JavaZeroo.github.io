@@ -31,11 +31,11 @@ DSA 首发于 [2025-09-29 的 DeepSeek-V3.2-Exp](https://www.deepseek.com/en/new
 
 DSA 想进一步减少这个“$N$”：先选出最多 $k$ 个位置，让主 MLA 只处理它们。两者的差异是：
 
-| 看哪个部分 | 原来的稠密 MLA | 加入 DSA 后 |
+| 对比项 | 原来的稠密 MLA | 加入 DSA 后 |
 |---|---|---|
 | 主 KV 的表示 | MLA 压缩表示 | 沿用 MLA 压缩表示 |
-| 主注意力计算范围 | 全部合法位置 | 索引器选出的集合 $\mathcal S_t$ |
-| 新增什么 | — | 小索引器、索引 key 缓存、top-k 选择 |
+| 主注意力计算范围 | 全部合法位置 | indexer 选出的集合 $\mathcal S_t$ |
+| 新增什么 | — | 小型 indexer、索引 key 缓存、top-k 选择 |
 | 最后谁计算输出 | 主 MLA | 仍是主 MLA，在集合内重新 softmax |
 
 ## 2. 先增加便宜的打分路径，再接到主 MLA
@@ -60,7 +60,7 @@ DSA 想进一步减少这个“$N$”：先选出最多 $k$ 个位置，让主 M
 
 - **小 key $k_s^I$：候选位置有什么特征？** 每个位置只存一份 128 维向量，降低全历史扫描的成本。
 - **索引 query $q_{t,j}^I$：当前要匹配哪些特征？** 64 个头提供多个可学习的匹配方向，复用已有的 $c_t^Q$ 生成。
-- **权重 $w_{t,j}^I$：这次各方向占多大作用？** 直接求和会等权混合；从当前 $h_t$ 生成权重，就能随 query 调整各方向的作用。权重可以为负，不是概率。
+- **权重 $w_{t,j}^I$：各个方向这次各占多大比重？** 直接求和会等权混合；从当前 $h_t$ 生成权重，就能随 query 调整各方向的作用。权重可以为负，不是概率。
 
 然后把各头的匹配结果合成**每个位置一个分数**：
 
@@ -72,7 +72,7 @@ $$
 
 这里 $j$ 是索引头。所有索引头共用同一个 $k_s^I$；主 MLA 的 128 个注意力头是另一组头。维度与投影来自[官方配置](https://github.com/deepseek-ai/DeepSeek-V3.2-Exp/blob/87e509a2e5a100d221c97df52c6e8be7835f0057/inference/config_671B_v3.2.json)和 [`Indexer` 实现](https://github.com/deepseek-ai/DeepSeek-V3.2-Exp/blob/87e509a2e5a100d221c97df52c6e8be7835f0057/inference/model.py#L435-L487)。
 
-ReLU 让打分具有非线性：去掉它，$\sum_j w_j q_j^\top k=(\sum_j w_jq_j)^\top k$，所有头可合成单个点积。论文选择 ReLU 还考虑了吞吐；图例放在文末展开区。
+ReLU 让打分具有非线性：去掉它，$\sum_j w_j q_j^\top k=(\sum_j w_jq_j)^\top k$，所有头会合并成单个点积。论文选择 ReLU 还考虑了吞吐；例子放在文末的折叠区。
 
 ## 4. indexer 在学什么：同一 query 下的位置重要性
 
@@ -91,7 +91,7 @@ ReLU 让打分具有非线性：去掉它，$\sum_j w_j q_j^\top k=(\sum_j w_jq_
 | 主语言模型 | 词表里的下一个 token | 预测文本中的下一个 token |
 | indexer | 当前 query 可见的历史位置 | 接近主 MLA 分配给各位置的注意力概率 |
 
-主注意力头共享一份选择集合，按头平均的 $p$ 就衡量这份集合能保留多少**平均注意力概率**；它是实用的代理目标，不等于完整的最终任务贡献。
+所有主注意力头共用一份选择集合，所以按头平均的 $p$ 衡量的是这份集合能保留多少**平均注意力概率**。它是一个实用的代理目标，不等于这些位置对最终任务的全部贡献。
 
 ## 5. indexer loss：把预测的位置分布拉向教师
 
@@ -111,7 +111,7 @@ $$
 \tag{A}
 $$
 
-例如位置 2：教师给 **70%**，索引器只给 **25%**，梯度就是 $0.25-0.70=-0.45$。梯度下降减去这个负数，便会**抬高位置 2 的分数**。下面可以亲自点一步：
+例如位置 2：教师给 **70%**，indexer 只给 **25%**，梯度就是 $0.25-0.70=-0.45$。梯度下降减去这个负数，便会**抬高位置 2 的分数**。下面可以自己点一步试试：
 
 <IndexerLearning />
 
@@ -136,12 +136,12 @@ p^{\mathcal S}_{t,:}\,\middle\|\,
 \tag{4}
 $$
 
-两边都在集合内归一化，不额外跑完整 dense 教师。代价是：集合外没有直接 KL 监督，集合内 loss 很低仍可能漏选。
+两边都在集合内归一化，不用额外跑一遍完整的 dense 教师。代价是集合外的位置没有直接的 KL 监督：集合内的 loss 很低，也仍可能漏选了重要位置。
 
-工程上切开两条梯度：indexer 的输入 $h,c^Q$ 和教师概率都 `detach`。**KL 只更新 indexer；语言模型损失只更新主模型。** 主 MLA 的计算结构沿用，参数在阶段 B 仍会更新。[报告 §2.1.1](https://arxiv.org/html/2512.02556v1#S2.SS1.SSS1)
+工程上把两条梯度隔开：indexer 的输入 $h,c^Q$ 和教师概率都 `detach`。**KL 只更新 indexer；语言模型损失只更新主模型。** 主 MLA 的计算结构沿用，参数在阶段 B 仍会更新。[报告 §2.1.1](https://arxiv.org/html/2512.02556v1#S2.SS1.SSS1)
 
 :::details[训练规模、代码与 128K 实现细节]
-官方两阶段设置，128K = 131072 token；每步序列数是全局规模：
+官方的两阶段设置如下（128K = 131072 token，每步序列数按全局计）：
 
 | 阶段 | 步数 × 每步序列数 × 长度 | 学习率 |
 |---|---|---|
@@ -163,16 +163,16 @@ main_optimizer.step()
 index_optimizer.step()
 ```
 
-[完整 CPU 教学示例](/files/dsa/dsa_training_demo.py)可运行 `python dsa_training_demo.py --check-only`。它检查因果性、归一化、梯度隔离和 $k=N$ 等价性；使用稠密矩阵模拟选择，不用于证明生产加速。
+[完整 CPU 教学示例](/files/dsa/dsa_training_demo.py)可以用 `python dsa_training_demo.py --check-only` 运行。它检查因果性、归一化、梯度隔离和 $k=N$ 等价性。示例用稠密矩阵模拟选择，不能用来证明生产环境里的加速。
 
-扩到长上下文时，以下是按公开目标推导的实现要求，官方未公开完整训练器：
+官方没有公开完整的训练器。扩到长上下文时，下面几条是按公开的训练目标推出的实现要求：
 
 - 128K × 128K 的 FP32 矩阵占 64 GiB，需要分块或重算。热身教师的 softmax 分母仍覆盖完整合法历史，不能逐 key 块独立归一化。
 - top-k 前屏蔽未来及其他 packed 样本；合法位置不足 $k$ 时，读取后继续屏蔽无效项。
 - 主注意力前后向都按选择集合访问 KV，并累加共享位置的梯度。先算全量分数再加 mask，无法省掉已经完成的打分。
 - 同时观察全局保留质量、长上下文任务和实际步时；集合内 KL 无法衡量所有漏选。
 
-实际索引 Q/K 还经过 RoPE、Hadamard 旋转与 FP8 量化；累加、ReLU 和头加权用 FP32。索引器与主 MLA 的 RoPE 布局不同。[固定版本代码](https://github.com/deepseek-ai/DeepSeek-V3.2-Exp/tree/87e509a2e5a100d221c97df52c6e8be7835f0057/inference)
+实际索引 Q/K 还经过 RoPE、Hadamard 旋转与 FP8 量化；累加、ReLU 和头加权用 FP32。indexer 与主 MLA 的 RoPE 布局不同。[固定版本代码](https://github.com/deepseek-ai/DeepSeek-V3.2-Exp/tree/87e509a2e5a100d221c97df52c6e8be7835f0057/inference)
 :::
 
 ## 补充：三个数学与工程细节
@@ -217,7 +217,7 @@ $$
 
 按[官方配置](https://github.com/deepseek-ai/DeepSeek-V3.2-Exp/blob/87e509a2e5a100d221c97df52c6e8be7835f0057/inference/config_671B_v3.2.json)与 [FlashMLA 的 V3.2 格式](https://github.com/deepseek-ai/FlashMLA/blob/ba89a3466e9470ad08ab39738d4e7bb66989e1e7/docs/20250929-hopper-fp8-sparse-deep-dive.md)估算：主 QK 为 576 维，value 为 512 维，128 个主 query 头；一次乘加计 2 FLOPs。
 
-主缓存每条 656 字节，额外索引每条 132 字节。理想读取从 $656N$ 变成 $656k+132N$，容量却从 $656N$ 增加到 $788N$。未计投影、top-k、量化和调度等开销，不是实测加速比。索引器仍全量扫描，整个 prefill 仍有二次复杂度。
+主缓存每条 656 字节，额外索引每条 132 字节。理想读取从 $656N$ 变成 $656k+132N$，容量却从 $656N$ 增加到 $788N$。未计投影、top-k、量化和调度等开销，不是实测加速比。indexer 仍要全量扫描，整个 prefill 仍有二次复杂度。
 :::
 
 继续阅读：[MLA 的压缩与计算形式](/2026/09/23/deepseek-attention-structures/) · [CPU 两阶段训练示例](/files/dsa/dsa_training_demo.py)。

@@ -13,7 +13,7 @@ const nodes = [
   { id: 'qh', x: 680, y: 30, w: 190, kind: 'op', lines: ['逐头 RMSNorm', '+ 后 64 维 RoPE'] },
   // kv
   { id: 'kv', x: 160, y: 150, w: 150, kind: 'main', lines: ['$W^{KV}$', '7168 → 512（单头）'] },
-  { id: 'kvn', x: 340, y: 150, w: 170, kind: 'op', lines: ['RMSNorm + RoPE(64)', '非 rope 维存 FP8'] },
+  { id: 'kvn', x: 340, y: 150, w: 170, kind: 'op', lines: ['RMSNorm + RoPE(64)', '其余 448 维存 FP8'] },
   { id: 'win', x: 540, y: 150, w: 150, kind: 'cache', lines: ['滑窗 cache', '最近 128 条 × 512'] },
   // compression
   { id: 'cmp', x: 160, y: 270, w: 220, kind: 'main', lines: ['重叠压缩 4 → 1', '$W^{aKV},W^{bKV},W^{aZ},W^{bZ}$：7168 → 2 × 512'] },

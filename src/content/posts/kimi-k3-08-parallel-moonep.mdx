@@ -26,15 +26,15 @@ import DedupSend from '../../components/k3/DedupSend.astro';
 
 先说清楚论文没给什么：§5 没有任何并行度、GPU 数、MFU 或吞吐。所以下文所有数字要么来自 config.json 的形状，要么并行度用字母代替。看到 $P$、$R$、$N$ 这些字母时，它们是变量，不是 K3 的真实配置。
 
-<K3ArchDiagram highlight={['moe', 'vision']} caption="这一篇的主角是 MoE 层的 expert 并行，配角是视觉编码器怎么塞进流水线的空隙里。" />
+<K3ArchDiagram highlight={['moe', 'vision']} caption="这一篇的主角是 MoE 层的 expert 并行，配角是视觉编码器怎么放进流水线的空隙里。" />
 
-## 并行布局：一句话
+## 预训练用的并行组合
 
 论文 §5.2 开头用一句话给出了预训练的并行组合：流水线并行（PP）带虚拟段（VP）、expert 并行（EP）、ZeRO-1 数据并行（DP）、Pipeline ZeRO-2 梯度分片（见 [ZeRO 那篇](/2026/09/05/llm-dp-zero/)）、上下文并行（CP，就是第 7 篇的 KCP）。MoE 层的 shared expert 在每个 EP rank 上都有一份副本；dispatch 和 combine 的 all-to-all 与计算重叠。**没有张量并行。** 这不奇怪：K3 每层的非 expert 参数只有几亿，routed expert 才是大头，而 expert 用 EP 切比用 TP 切自然得多。
 
 这几种并行各切什么维度、各让谁等谁，是通用知识，放在「大模型笔记」专栏里：[并行总览](/2026/09/05/llm-parallel-overview/)逐一讲了每种并行切什么、怎么通信，[流水线并行](/2026/09/05/llm-pipeline-1f1b/)推了气泡占比 $(P-1)/m$ 和每个 rank 在途激活 $P-r$ 份这两个后面要用的结论。这一篇默认你知道这两件事，只讲 K3 自己做的。
 
-并行的所有问题都可以问成一句话：**谁在等谁**。K3 训练里的等待一共四类，下面先把它们列出来，再逐个看 §5.2.1 和 §5.2.3 怎么处理。
+并行的所有问题都可以问成一句话：**谁在等谁**。下面先把 K3 训练里的等待分类列出来，再逐个看 §5.2.1 和 §5.2.3 怎么处理。
 
 ## 训练中的四类等待
 
@@ -47,12 +47,12 @@ import DedupSend from '../../components/k3/DedupSend.astro';
 | 谁在等谁 | 在哪里发生 | K3 的做法 |
 |---|---|---|
 | **rank 等 rank** | EP：token 分配不均，最慢的 rank 决定这一层的时间 | MoonEP 的完全平衡 |
-| | PP：warmup 和 cooldown 的气泡 | ViT 的计算塞进气泡（§5.2.3） |
+| | PP：warmup 和 cooldown 的气泡 | 把 ViT 的计算放进气泡（§5.2.3） |
 | **host 等 device** | 每层 MoE 的 token 数每步不同，CPU 要等 GPU 算出来才能 launch expert GEMM | 完全平衡之后 shape 静态已知，不再同步 |
 | **SM 等 SM** | 一个 rank 内部，各 expert 的 token 数仍然偏斜，固定顺序的 GEMM 调度让部分 SM 先空下来 | 按当前 token 分布选参数的 GEMM 调度器 |
 | **计算等通信** | dispatch / combine 的 all-to-all；冗余 expert 的权重预取 | 与计算重叠；shared expert 放到另一个 stream 上 |
 
-前三类是 MoonEP 一次解决的，下面从它的目标开始推。流水线气泡里塞 ViT 的部分放在本篇最后。
+前三类都在 MoonEP 这一节里处理，下面从它的目标开始推。流水线气泡里放 ViT 的部分放在本篇最后。
 
 ## MoonEP：从「完全平衡」这个目标出发
 
@@ -73,13 +73,13 @@ MoonEP 把目标定得很死：每个 rank 恰好收到 $S\times K$ 份 token。
 1. 挑一个欠载的 rank $u$ 和一个过载的 rank $o$。
 2. 从 $o$ 搬 token 到 $u$，**一次把 $u$ 补满到恰好 $S\times K$**。$o$ 搬走这些之后可能仍然过载、正好平衡，或者反过来变成欠载，把它放回对应的集合。
 
-每一步让一个欠载 rank 变成平衡，而**被补满的 rank 之后不再变动**，所以最多 $R-1$ 步就结束。整个证明就靠这一点：每个 rank 最多被补一次，所以它收到的远端 token 全部来自**同一个** rank $o$。而 $o$ 搬出去的 token 都属于它自己的本地 expert（它只在过载时往外搬，过载的 rank 从来没收过别人的 token），最多 $E/R$ 个。远端 token 涉及几个 expert，$u$ 就需要几个冗余 expert，所以不超过 $E/R$。证毕。
+每一步让一个欠载 rank 变成平衡，而**被补满的 rank 之后不再变动**，所以最多 $R-1$ 步就结束。整个证明就靠这一点：每个 rank 最多被补一次，所以它收到的远端 token 全部来自**同一个** rank $o$。而 $o$ 搬出去的 token 都属于它自己的本地 expert，因为它只在过载时往外搬，而过载的 rank 从来没收过别人的 token。本地 expert 最多 $E/R$ 个。远端 token 涉及几个 expert，$u$ 就需要几个冗余 expert，所以不超过 $E/R$。证毕。
 
 把这个过程动手走一遍：
 
 <MoonEpFill />
 
-多按几次「随机 router 输出」，冗余数从来不会超过 2。注意第二步里 $o$ 被搬到欠载的情况：它之后会被别的过载 rank 补一次，仍然只涉及一个来源。
+多按几次「随机 router 输出」，冗余数从来不会超过 2。注意第二步里 $o$ 搬完后变成欠载的情况：它之后会被别的过载 rank 补一次，仍然只涉及一个来源。
 
 ### 定理 2：这个上界基本是紧的
 
@@ -127,7 +127,7 @@ $E = 896$。EP 大小论文没给，按几个可能的值算本地 expert 数，
 
 分数为什么不能一起省：combine 阶段每个 expert 的输出要乘各自的分数，router 给同一 token 的两个 expert 的分数不同，所以第二条仍带它的 4 字节，只是不带那 7 KB。DeepEP 和 MoonEP 都在减 dispatch 流量，走的是两条路：DeepEP 把每一行量化到 FP8 让行变小，MoonEP 让行变少且保持全精度。
 
-顺带一提：MoonEP 的 C++ 只有 478 行，全是内存管理；所有 GPU 内核包括规划器都用 CUTLASS 的 CuTe DSL 以 Python 写成。
+顺带一提：MoonEP 的 C++ 只有 478 行，全是内存管理；所有 GPU 内核（包括规划器）都是用 CUTLASS 的 CuTe DSL 在 Python 里写的。
 
 还有一个好处：CPU 不用再每层等 GPU。常规 MoE 实现里每一层每个 expert 收到多少 token 都在变，CPU 必须等 GPU 算出实际数字才能 launch expert 计算，每层同步一次，流水线在层与层之间停顿。完全平衡后每个 rank 每层都是 $S\times K$ 份，**所有层的计算 shape 静态已知**，这个同步就没有了，host 侧的 launch 开销也跟着减轻。
 
@@ -139,18 +139,18 @@ rank 之间平衡了，rank 内部 $E/R$ 个 expert 各自收到多少 token 仍
 
 [第 5 篇](/2026/09/05/kimi-k3-05-stable-latentmoe/)的 Quantile Balancing 也是在做负载均衡，两者不冲突，是分工。QB 通过 router 偏置改变**路由本身**，让 expert 的负载在统计上平衡，管的是模型训练得好不好；MoonEP 不改路由，接受 router 给出的任何结果，通过冗余副本让**每一步的执行形状**完全一致，管的是每一步跑得齐不齐。QB 做得越好，MoonEP 需要的冗余越少；但只要 QB 不是逐 micro-batch 精确的（它本来就不是），MoonEP 就有活干。
 
-## 视觉编码器：塞进气泡里
+## 视觉编码器：把计算放进流水线气泡
 
-§5.2.3 讲的是另一类 rank 等 rank：流水线 warmup 和 cooldown 的气泡。这些空隙通常是浪费掉的，K3 往里面塞了视觉编码器的计算。先把时间线放在这里，切到「ViT 填气泡」视图看红色方块：
+§5.2.3 讲的是另一类 rank 等 rank：流水线 warmup 和 cooldown 的气泡。这些空隙通常是浪费掉的，K3 往里面放了视觉编码器的计算。先把时间线放在这里，切到「ViT 填气泡」视图看红色方块：
 
 <PpTimeline />
 
-多模态训练里 MoonViT-V2 的工作量随样本剧烈变化，一张大图或一段长视频会让编码器时间暴涨，并且让持有它的设备成为拖后腿的那个。K2.5 引入过 Decoupled Encoder Process，把 ViT 和文本训练拆成独立阶段，并把视觉的前向和反向在 PP stage 之间摊平。K3 更进一步观察到了 interleaved 1F1B 的一个形状特征：**头几个 micro-batch 的文本前向全挤在最开头，末几个 micro-batch 的文本反向全挤在最末尾**。于是把 ViT 的计算拆开：头几个 micro-batch 的 ViT 前向同步地先做，其余的 ViT 前向塞进流水线气泡；反向对称处理。上面时间线里的红色方块就是这个安排的示意。结果是大部分 ViT 计算被藏在气泡里，视觉编码器的有效开销基本消失。
+多模态训练里 MoonViT-V2 的工作量随样本剧烈变化，一张大图或一段长视频会让编码器时间暴涨，并且让持有它的设备成为拖后腿的那个。K2.5 引入过 Decoupled Encoder Process，把 ViT 和文本训练拆成独立阶段，并把视觉的前向和反向在 PP stage 之间摊平。K3 进一步注意到 interleaved 1F1B 时间线的一个特点：**头几个 micro-batch 的文本前向全挤在最开头，末几个 micro-batch 的文本反向全挤在最末尾**。于是把 ViT 的计算拆开：头几个 micro-batch 的 ViT 前向同步地先做，其余的 ViT 前向放进流水线气泡；反向对称处理。上面时间线里的红色方块就是这个安排的示意。结果是大部分 ViT 计算被藏在气泡里，视觉编码器的有效开销基本消失。
 
-塞进气泡的前提是单个样本的编码器计算不能太长，否则塞不下，还会让持有大图的设备拖慢整条流水线。所以配套的是**动态上下文并行**：一张大图沿 patch 维切到多个设备上，注意力通过跨 CP rank 收集 KV（gather-KV）来算；每个 CP 组再切成若干子组，多张大图按负载均衡分配过去，让通信占比不随规模增长。动态上下文并行把单个样本的编码时间压下来，气泡调度把这些计算放进空闲时间，两者配合，视觉编码器才不再拖慢训练。
+放进气泡的前提是单个样本的编码器计算不能太长，否则放不下，还会让持有大图的设备拖慢整条流水线。所以配套的是**动态上下文并行**：一张大图沿 patch 维切到多个设备上，注意力通过跨 CP rank 收集 KV（gather-KV）来算；每个 CP 组再切成若干子组，多张大图按负载均衡分配过去，让通信占比不随规模增长。动态上下文并行把单个样本的编码时间压下来，气泡调度把这些计算放进空闲时间，两者配合，视觉编码器才不再拖慢训练。
 
 ## 小结
 
-这一篇的所有内容可以收进一张表：rank 等 rank、host 等 device、SM 等 SM、计算等通信。MoonEP 用一个定理解决前两类：每个 rank 预留 $E/R$ 个冗余 expert 槽位，任何 router 输出都能补到每个 rank 恰好 $S\times K$ 份 token；平衡带来的静态 shape 又顺手消掉了 host 同步和 $R$ 倍的通信缓冲。第三类靠按负载分配的 GEMM 调度，第四类靠 stream 重叠和把 ViT 塞进流水线气泡。
+这一篇的所有内容可以收进一张表：rank 等 rank、host 等 device、SM 等 SM、计算等通信。MoonEP 用一个定理解决前两类：每个 rank 预留 $E/R$ 个冗余 expert 槽位，任何 router 输出都能补到每个 rank 恰好 $S\times K$ 份 token；平衡带来的静态 shape 又顺手消掉了 host 同步和 $R$ 倍的通信缓冲。第三类靠按负载分配的 GEMM 调度，第四类靠 stream 重叠和把 ViT 放进流水线气泡。
 
 时间上的等待解决了，下一个问题是空间。流水线让 rank 0 攒着 $P$ 份甚至更多的激活，冗余 expert 让每个 rank 要为一倍的 expert 权重留位置，而 2.8T 参数本身的梯度和优化器状态还没算。[第 9 篇](/2026/09/05/kimi-k3-09-memory/)从一张每卡显存账本开始。

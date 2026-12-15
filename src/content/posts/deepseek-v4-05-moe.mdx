@@ -21,7 +21,7 @@ import ScoreDemo from '../../components/v4/ScoreDemo.astro';
 
 <V4ArchDiagram highlight={['moe', 'hashmoe']} caption="你现在在这里：每层注意力后面的 FFN。61 层全部是 MoE，前三层是 hash-MoE。" />
 
-## 数字
+## V4 与 V3 的 MoE 配置对照
 
 | | DeepSeek-V3 | V4-Pro | V4-Flash |
 |---|---|---|---|
@@ -82,7 +82,7 @@ $\sqrt{\operatorname{softplus}(x)}$ 保留了 sigmoid 想要的性质，去掉�
 - 导数 $\sigma(x) / (2\sqrt{\operatorname{softplus}(x)})$ 在正半轴按 $1/(2\sqrt{x})$ 衰减，永远不为零。
 - 处处非负，所以加偏置排序、按比例归一化这两步的含义不变。
 
-开方而不是直接用 softplus，我的理解是压一下正半轴的增长速度，否则少数几个高分会把归一化后的权重推向 one-hot。
+为什么要开方，而不是直接用 softplus？我的理解是为了压低正半轴的增长速度，否则少数几个高分 expert 会把归一化后的权重推向 one-hot。
 
 代码里三种打分并存，config 选 `sqrtsoftplus`：
 
@@ -99,9 +99,9 @@ weights *= self.route_scale                          # × 2.5
 
 ## 改动二：前三层用 hash routing
 
-DeepSeek-V3 的前三层是稠密 FFN，理由是浅层的路由不稳定、负载难平衡。V4 把它们也换成 MoE，但路由不看分数，**按 token id 查一张固定的表**：`tid2eid` 的形状是 $[129280 \times 6]$，每个词表 id 对应 6 个 expert 编号，训练时不更新。混合权重仍由 router 打分算（分数 gather 到查表选出的 6 个上再归一化），只是「选谁」是固定的。这是 Roller 等 2021 年 Hash Layers 的做法。
+DeepSeek-V3 的前三层是稠密 FFN，理由是浅层的路由不稳定、负载难平衡。V4 把它们也换成 MoE，但路由不看分数，**按 token id 查一张固定的表**：`tid2eid` 的形状是 $[129280 \times 6]$，每个词表 id 对应 6 个 expert 编号，训练时不更新。混合权重仍用 router 的打分算：取出查表选中的 6 个 expert 的分数，再归一化。只是「选谁」是固定的。这是 Roller 等 2021 年 Hash Layers 的做法。
 
-为什么浅层可以这样：第 0 层的输入就是词嵌入，路由 logit $\mathbf{w}_i^\top \mathbf{x}_t$ 本来就只是 token id 的函数；第 1、2 层的隐状态也主要由 token 自身决定。学出来的路由在浅层近似等于一张查表，干脆把表固定下来。收益：
+为什么浅层可以这样：第 0 层的输入就是词嵌入，路由 logit $\mathbf{w}_i^\top \mathbf{x}_t$ 本来就只是 token id 的函数；第 1、2 层的隐状态也主要由 token 自身决定。所以浅层学出来的路由近似于查表，不如干脆把表固定下来。收益：
 
 - **负载均衡可以离线做。** 表是预先构造的，可以直接让每个 expert 分到的 token 频率之和相等，不需要偏置调整，也不会有路由抖动。
 - **确定性。** 同一个 token 在任何上下文里都走同一组 expert，浅层的行为可预测。
@@ -111,19 +111,19 @@ DeepSeek-V3 的前三层是稠密 FFN，理由是浅层的路由不稳定、负�
 
 ## 改动三：极小的序列级平衡损失
 
-无辅助损失路由靠偏置在**全局 batch** 上平衡负载，但单条序列内部可能极端不均匀，比如一整段代码全打到同一个 expert 上。V3 就已经加过一个序列级平衡损失来兜底，V4 沿用，权重 $10^{-4}$，偏置更新速度 0.001。论文的措辞是「防止单条序列内的极端不平衡」，它不是主力，主力仍是偏置。
+无辅助损失路由靠偏置在**全局 batch** 上平衡负载，但单条序列内部可能极端不均匀，比如一整段代码全打到同一个 expert 上。V3 就已经加过一个序列级平衡损失来兜底，V4 沿用，权重 $10^{-4}$，偏置更新速度 0.001。论文的措辞是「防止单条序列内的极端不平衡」。平衡负载主要还是靠偏置，这个损失只是兜底。
 
-另一个相关的改动：V3 限制每个 token 最多路由到 $M = 4$ 个节点（node-limited routing），为了压 EP 通信；V4 **去掉了这个限制**，代之以重新设计的并行策略（§3.1 的细粒度 EP 通信重叠）。路由自由度回到纯 top-$k$。
+另一个相关的改动：V3 限制每个 token 最多路由到 $M = 4$ 个节点（node-limited routing），为了压 EP 通信；V4 **去掉了这个限制**，改用重新设计的并行策略（§3.1 的细粒度 EP 通信重叠）。路由回到不受限的 top-$k$。
 
 ## 改动四：SwiGLU 截断
 
-来自 §4.2.3 的训练稳定性一节。V4 训练中 loss spike 一直和 MoE 层里的离群激活相关；对策之一是给 SwiGLU 加硬截断（gpt-oss 的做法）：
+来自 §4.2.3 的训练稳定性一节。V4 训练中的 loss spike 总是和 MoE 层里的离群激活同时出现；对策之一是给 SwiGLU 加硬截断（gpt-oss 的做法）：
 
 $$
 E(\mathbf{x}) = W_2\Big(\operatorname{SiLU}\big(\min(W_1 \mathbf{x},\ 10)\big) \odot \operatorname{clamp}(W_3 \mathbf{x},\ -10,\ 10)\Big).
 $$
 
-上支截到 $[-10, 10]$，门只截上界。为什么门不截下界：$\operatorname{SiLU}(x) = x\sigma(x)$ 在负半轴自带有界（最小值约 $-0.28$），只有正半轴会无界增长。乘积的绝对值于是不超过 $10 \times 10 = 100$。config 里 `swiglu_limit = 10`，代码：
+up 分支截到 $[-10, 10]$，gate 分支只截上界。为什么 gate 不截下界：$\operatorname{SiLU}(x) = x\sigma(x)$ 在负半轴本身有界（最小值约 $-0.28$），只有正半轴会无界增长。这样乘积的绝对值就不超过 $10 \times 10 = 100$。config 里 `swiglu_limit = 10`，代码：
 
 ```python
 gate = self.w1(x).float()
@@ -134,7 +134,7 @@ if self.swiglu_limit > 0:
 x = F.silu(gate) * up
 ```
 
-论文说它「有效地消除了离群值」而且不损性能。和 Kimi K3 的 [SiTU-GLU](/2026/09/05/kimi-k3-05-stable-latentmoe/) 对照：目标一样（给乘积加上界），K3 用 $\beta\tanh(x/\beta)$ 软截断保住梯度，V4 用硬 clamp，截断区梯度为零。两家都是在 2.8T / 1.6T 的规模上遇到了离群激活，才加的截断。
+论文说它「有效地消除了离群值」而且不损性能。和 Kimi K3 的 [SiTU-GLU](/2026/09/05/kimi-k3-05-stable-latentmoe/) 对照：目标一样（给乘积加上界），K3 用 $\beta\tanh(x/\beta)$ 软截断保住梯度，V4 用硬 clamp，截断区梯度为零。两家都是在 2.8T / 1.6T 的规模上遇到离群激活之后，才加上截断。
 
 shared expert 用同一个 `Expert` 类，也截断。
 

@@ -35,7 +35,7 @@ import K31DsaDiagram from '../../components/k3/K31DsaDiagram.astro';
 | vLLM | [`62529d6a2d22`](https://github.com/vllm-project/vllm/commit/62529d6a2d22586c72c19aaf993840f4e064a680) | K3.1 的层分派、索引器、稀疏 MLA 和缓存 |
 | SGLang | [`b174f4bb4fe0`](https://github.com/sgl-project/sglang/commit/b174f4bb4fe0f316cf625aa5441f0ea5bd65cd84) | 独立核验配置约束、索引器连接方式与输出门 |
 
-读配置类时有一个容易踩的坑：vLLM 的 `KimiLinearDSAConfig` 默认写着 `index_num_heads=16`、`index_head_dim=64`，而发布配置明确覆盖成了 **32 头、128 维**。要分析这个模型，应以 checkpoint 的值为准；框架支持的其他分支不等于这个 checkpoint 用了它们。[配置类][vcfg]里为 RoPE、RMSNorm 保留的兼容路径也是如此。
+读配置类时有一个容易踩的坑：vLLM 的 `KimiLinearDSAConfig` 默认写着 `index_num_heads=16`、`index_head_dim=64`，而发布配置明确覆盖成了 **32 头、128 维**。要分析这个模型，应以 checkpoint 的值为准；框架支持某个分支，不等于这个 checkpoint 用了它。[配置类][vcfg]里为 RoPE、RMSNorm 保留的兼容路径也是如此。
 
 ## 93 层主干保留，只替换原来的 24 个 MLA 位置
 
@@ -51,7 +51,7 @@ $$
 
 其中 `dsa_config.dsa_layers` 为 `4, 8, …, 92, 93`，与 `linear_attn_config.full_attn_layers` 完全相同。这里的 **`full_attn_layers` 是从 K3 沿用的层分类字段**，不能据此认定这些位置仍执行稠密注意力。vLLM 实例化每层时，先判断是不是 KDA，再判断是不是 DSA；命中后构造的是 `KimiK3DSAAttention`。[代码：`KimiDecoderLayer`][vmodel]
 
-把 K3.1 配置与本系列此前保存的 K3 配置逐项比较，结构变化可以压成这张表：
+把 K3.1 配置与本系列此前保存的 K3 配置逐项比较，结构变化可以归纳成下面这张表：
 
 | 部分 | K3 | K3.1 Pro |
 |---|---|---|
@@ -59,9 +59,9 @@ $$
 | KDA | 69 层，96 头 × 128 维 | 相同；短卷积核 4、衰减下界 −5、满秩输出门也相同 |
 | 原 MLA 位置 | 24 层 Gated MLA | **24 层 Gated DSA** |
 | 主注意力维度 | 96 头；Q 低秩 1536；KV latent 512 | 相同 |
-| 位置编码与门 | MLA NoPE，sigmoid 输出门 | 保留；新增索引器也不加 RoPE |
+| 位置编码与输出门 | MLA NoPE，sigmoid 输出门 | 保留；新增索引器也不加 RoPE |
 | 深度连接 | Block AttnRes，每 12 个 decoder layer 一块 | 相同 |
-| FFN | 第一层 Dense，其余 92 层 Stable LatentMoE | 相同 |
+| FFN | 第 1 层稠密 FFN，其余 92 层 Stable LatentMoE | 相同 |
 | MoE | latent 3584；896 个 routed expert 中选 16；2 个 shared expert；expert 中间维 3072 | 相同 |
 | 视觉 | MoonViT-V2 + projector | `vision_config` 相同 |
 | 上下文上限 | 1048576 | 相同 |
@@ -76,9 +76,9 @@ K3 的 MLA 每次要对全部可见历史做注意力。历史长度到 1M 时�
 
 <K31DsaDiagram stage="indexer" />
 
-令 $x_t\in\mathbb R^{7168}$ 表示本层送入注意力的隐藏态。索引器有三路输入变换，下面按 [vLLM 的 `KimiK3DSAIndexer`][vdsa] 展开。
+令 $x_t\in\mathbb R^{7168}$ 表示本层送入注意力的隐藏状态。索引器有三路输入变换，下面按 [vLLM 的 `KimiK3DSAIndexer`][vdsa] 展开。
 
-### Query 从主注意力已经算好的低秩表示分出
+### Query 复用主注意力已经算好的低秩表示
 
 先回顾 MLA 的 query：它先下投影到 1536 维，做 RMSNorm，再展开到各个主注意力头。索引器复用前半段：
 
@@ -104,7 +104,7 @@ $$
 
 这里用的是**带增益和偏置的 LayerNorm**。vLLM 的 `KimiK3DSAIndexerKNorm.forward` 在 FP32 中做归一化，再转回输入 dtype；SGLang 的 `_init_dsa` 也明确要求 `index_k_norm_type="layernorm"`。不要因为主干大量使用 RMSNorm，就把索引 key 的归一化也写成 RMSNorm。[vLLM 实现][vdsa]、[SGLang 配置][scfg]
 
-### 每个索引头还有一个输入相关的权重
+### 每个索引头还有一个由输入决定的权重
 
 第三路投影给出 32 个标量：
 
@@ -117,7 +117,7 @@ $$
 
 ## 点积经过 ReLU 后按头求和，再取 top-2048
 
-三路投影得到的是小 query、历史小 key，以及各头权重。下一步需要把 32 个头对同一个历史 token 的判断合成一个分数。
+三路投影得到的是索引 query、历史位置的索引 key，以及各头权重。下一步需要把 32 个头对同一个历史 token 的判断合成一个分数。
 
 忽略低精度量化与中间舍入，代码对应的打分可以写成：
 
@@ -194,13 +194,13 @@ W_g:\ 7168\rightarrow12288.
 \tag{10}
 $$
 
-门放在 $W_o$ **之前**，逐通道作用于 $96\times128$ 维的注意力输出。vLLM 的融合前向返回 `o_proj(_gate_sigmoid_mul(attn_out, gate))`；SGLang 则包装 `o_proj.forward`，先做 `x * torch.sigmoid(gate)`，再执行原来的输出投影。两套实现的位置一致。[vLLM][vdsa]、[SGLang][sk3]
+输出门放在 $W_o$ **之前**，逐通道作用于 $96\times128$ 维的注意力输出。vLLM 的融合前向返回 `o_proj(_gate_sigmoid_mul(attn_out, gate))`；SGLang 则包装 `o_proj.forward`，先做 `x * torch.sigmoid(gate)`，再执行原来的输出投影。两套实现的位置一致。[vLLM][vdsa]、[SGLang][sk3]
 
-推理时，MLA 可以把 $W^K_h$ 吸收到 query 一侧，在低维 latent 上完成计算，再恢复各头 value 输出。稀疏化没有要求显式展开所有历史 K/V。这里把展开式写出来，是为了看清楚：**DSA 限制的是注意力访问的历史位置，MLA 压缩的是每个位置的 KV 表示，Gated 控制的是注意力输出。**
+推理时，MLA 可以把 $W^K_h$ 吸收到 query 一侧，在低维 latent 上完成计算，再恢复各头 value 输出。稀疏化没有要求显式展开所有历史 K/V。这里把展开式写出来，是为了看清楚：**DSA 限制的是注意力访问的历史位置，MLA 压缩的是每个位置的 KV 表示，输出门控制的是注意力输出。**
 
 ## 在两套引擎中追踪同一条 DSA 前向路径
 
-把数学结构对回代码时，文件名容易造成错觉：vLLM 有单独的 `dsa.py`，SGLang 却主要沿用 `DeepseekV2AttentionMLA`。类名带 V2 并不代表只实现了稠密 MLA，要继续看它是否构造 indexer、是否走 DSA 后端。
+把数学结构对回代码时，文件名容易让人误判：vLLM 有单独的 `dsa.py`，SGLang 却主要沿用 `DeepseekV2AttentionMLA`。类名带 V2 并不代表只实现了稠密 MLA，要继续看它是否构造 indexer、是否走 DSA 后端。
 
 | 检查点 | vLLM | SGLang |
 |---|---|---|
@@ -208,7 +208,7 @@ $$
 | 注意力模块 | `KimiDecoderLayer` 构造 `KimiK3DSAAttention` | `KimiK3MLAAttention` 继承 `DeepseekV2AttentionMLA` |
 | 接入索引器 | `MLAModules(indexer=..., is_sparse=True)` | 父类在 `use_dsa` 路径构造 `Indexer` |
 | 索引器投影 | `wq_index`、合并的 `wkv_index` | `wq_b`、`wk`、`weights_proj`，也可融合 |
-| 输出门 | `_gate_sigmoid_mul` 后执行 `o_proj` | 包装 `o_proj.forward`，在投影前乘门 |
+| 输出门 | `_gate_sigmoid_mul` 后执行 `o_proj` | 包装 `o_proj.forward`，在投影前乘输出门 |
 | 避免漏接 DSA | 检查实际构造的 DSA 层数与配置一致 | `_check_dsa_indexer_loaded` 检查索引器权重全部加载 |
 
 对应源码分别是 [vLLM model.py][vmodel]、[dsa.py][vdsa]，以及 [SGLang kimi_k3.py][sk3]、[deepseek_v2.py][sdeep]、[dsa_indexer.py][sindex]。
@@ -256,7 +256,7 @@ y = o_proj(z * sigmoid(g_proj(x)))                # [7168]
 
 理解了选择流程，就可以回答两个实际问题：省掉了什么计算，又需要存什么。
 
-**首先，top-2048 不是缓存容量。** 今天这个 query 没选中的历史位置，下一步可能被选中。DSA 仍要保存全部可用历史的主 KV，以及用来重新打分的索引 key。
+**首先，top-2048 不是缓存容量。** 当前这个 query 没选中的历史位置，后面的 query 可能会选中。DSA 仍要保存全部可用历史的主 KV，以及用来重新打分的索引 key。
 
 在每个 DSA 层，逻辑内容是：
 

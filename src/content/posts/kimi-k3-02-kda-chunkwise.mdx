@@ -92,8 +92,8 @@ $$
 
 读法：
 
-- **块间那一行**，先把整个状态按这一块的总衰减 $\gamma^C$ 逐通道缩一下，再加上这一块的写入。写入是「每个 key 按它到块尾的剩余距离衰减」乘「修正后的伪值（pseudo-value）」$\widetilde{\mathbf{V}}$。伪值的意思是：$\mathbf{U}$ 是 $\mathbf{V}$ 减掉块内更早的 key 已经存进状态、能被查出来的那部分，也就是 delta rule 的「先擦除再写入」只在块内做的版本；$\mathbf{W}\mathbf{S}_{[t]}$ 是这些擦除作用到进入块时的状态上的那一部分。
-- **块内那一行**，$\mathbf{A}$ 是一个 $C \times C$ 的下三角矩阵，第 $(i, j)$ 项是 $q_i$ 和 $k_j$ 的内积，每个通道再乘上 $\gamma^i / \gamma^j$，也就是从 $j$ 到 $i$ 之间的衰减。保留对角线，因为每个输出读的是「当前 token 更新之后」的状态。
+- **块间那一行**：先把整个状态按这一块的总衰减 $\gamma^C$ 逐通道缩小，再加上这一块的写入。写入项是两部分相乘：每个 key 按它到块尾的剩余距离衰减，再乘修正后的伪值（pseudo-value）$\widetilde{\mathbf{V}}$。伪值由两项组成。$\mathbf{U}$ 是 $\mathbf{V}$ 减掉块内更早的 key 已经存进状态、能被查出来的内容，相当于只在块内做的 delta rule「先擦除再写入」。$\mathbf{W}\mathbf{S}_{[t]}$ 是这些擦除作用在进入块时的状态上的那一部分。
+- **块内那一行**：$\mathbf{A}$ 是一个 $C \times C$ 的下三角矩阵，第 $(i, j)$ 项是 $q_i$ 和 $k_j$ 的内积，每个通道再乘上 $\gamma^i / \gamma^j$，也就是从 $j$ 到 $i$ 之间的衰减。保留对角线，因为每个输出读的是「当前 token 更新之后」的状态。
 - **哪些是矩阵乘**：$\mathbf{A}$ 是 $(C \times d_k)(d_k \times C)$，$\mathbf{A}\widetilde{\mathbf{V}}$ 是 $(C \times C)(C \times d_v)$，块间写入是 $(d_k \times C)(C \times d_v)$，$\mathbf{W}\mathbf{S}$ 是 $(C \times d_k)(d_k \times d_v)$。除了求逆，全是 Tensor Core 能直接算的矩阵乘。
 - Kimi Linear 的 FLOPs 公式（每头，$C = 64$）：$6Td_h^2 + 3TCd_h + TC^2$，对 $T$ 线性；softmax 注意力是 $2T^2 d_h$。
 
@@ -124,7 +124,7 @@ S^2 = T^2 S^1 + \beta^2 k^2 v^{2\top}
 = T^2 T^1 S^0 + T^2\,\beta^1 k^1 v^{1\top} + \beta^2 k^2 v^{2\top}.
 $$
 
-规律出来了：每个 $S^0$ 前面是所有转移矩阵的乘积，每个第 $i$ 步的写入 $\beta^i k^i v^{i\top}$ 前面是它之后的转移矩阵 $T^{i+1}, \dots, T^r$ 的乘积（后发生的在左边，因为每次都是左乘）。一般地
+规律出来了：$S^0$ 要左乘所有转移矩阵；第 $i$ 步的写入 $\beta^i k^i v^{i\top}$ 要左乘它之后的转移矩阵 $T^{i+1}, \dots, T^r$。后发生的在左边，因为每次都是左乘。一般地
 
 $$
 S^{r}
@@ -188,7 +188,7 @@ Y := \operatorname{Diag}(\alpha^r) P^{r-1}
 = \operatorname{Diag}(\gamma^r) - \sum_{i=1}^{r-1} \operatorname{Diag}(\gamma^{i\to r})\, k^i w^{i\top}.
 $$
 
-用的是第 2 步的第一条性质：衰减多乘了一步。注意 $Y$ 已经具有命题要的形状，只是求和还差 $i = r$ 这一项。再乘左边的 $(I - \beta^r k^r k^{r\top})$：
+用的是第 2 步的第一条性质：衰减多乘了一步。注意 $Y$ 已经是命题要的形状，只是求和还差 $i = r$ 这一项。再乘左边的 $(I - \beta^r k^r k^{r\top})$：
 
 $$
 P^r = Y - \beta^r k^r \big(k^{r\top} Y\big).
@@ -218,7 +218,7 @@ $$
 
 最后一项补上了 $\operatorname{Diag}(\gamma^{r\to r}) = I$，求和就凑齐到 $i = r$。命题得证。
 
-回头看 $w^r$ 的含义：$\operatorname{Diag}(\gamma^r)k^r$ 是「从块开头看过去的 key $k^r$」，减去的每一项是块内更早的 key $k^i$ 与 $k^r$ 的（带衰减的）内积乘上 $w^i$，也就是更早的擦除已经覆盖掉的方向。$w^r$ 告诉你第 $r$ 步的擦除要怎么作用到进入块时的状态 $S^0$ 上。
+回头看 $w^r$ 的含义：$\operatorname{Diag}(\gamma^r)k^r$ 是「从块开头看过去的 key $k^r$」。减去的每一项是 $w^i$ 乘一个系数，系数是块内更早的 key $k^i$ 与 $k^r$ 带衰减的内积。这些项对应更早的擦除已经覆盖掉的方向。$w^r$ 告诉你第 $r$ 步的擦除要怎么作用到进入块时的状态 $S^0$ 上。
 
 **第 4 步：$H^r$ 的 WY 表示，同样的归纳。**
 
@@ -344,14 +344,14 @@ $$
 
 ## 数值问题：$1/\Gamma$ 会溢出
 
-公式 (4) 里 $\mathbf{K}/\Gamma$ 把 key 除以累积衰减。$\Gamma$ 是一串 $(0,1)$ 里的数的乘积，倒数可以任意大，半精度下溢出。
+公式 (4) 里 $\mathbf{K}/\Gamma$ 把 key 除以累积衰减。$\Gamma$ 是一串 $(0,1)$ 里的数的乘积，倒数可以任意大，半精度下会溢出。
 
 标准解法（GLA 的做法，Kimi Linear 沿用）是转到对数空间：令 $g_r = \log \gamma^r$（对每步的 log-decay 做前缀和），那么 $\gamma^i/\gamma^j = \exp(g_i - g_j)$，对 $j \le i$ 永远不超过 1。问题是矩阵乘要求把 $\exp(g_i - g_j)$ 拆成「只依赖行」乘「只依赖列」的两个因子，拆开就又回到了 $\exp(g_i)\cdot\exp(-g_j)$，后者会溢出。
 
 于是再把 $C = 64$ 的块切成 16-token 的二级 tile，以 tile 起点 $s$ 为参考：
 
-- **非对角 tile**（query $i$ 在后面的 tile，key $j$ 在前面的 tile）：$\exp(g_i - g_j) = \exp(g_i - g_s)\cdot\exp(g_s - g_j)$，$i \ge s > j$，两个因子都不超过 1，可以放心拆成两边、用 BF16 矩阵乘。
-- **对角 tile**（$i$、$j$ 同在一个 tile）：同样拆法里 $\exp(g_s - g_j)$ 是 $\ge 1$ 的，16 步累计能有多大取决于每步的 log-decay 有没有下界。Kimi Linear 的映射没有下界，所以对角 tile 只能对每一对位置 $(i, j)$ 单独用 FP32 算 $\exp(g_i - g_j)$，不走 Tensor Core。论文说这是块内计算的主要瓶颈。
+- **非对角 tile**（query $i$ 在后面的 tile，key $j$ 在前面的 tile）：$\exp(g_i - g_j) = \exp(g_i - g_s)\cdot\exp(g_s - g_j)$，$i \ge s > j$，两个因子都不超过 1，可以放心拆成行、列两个因子，用 BF16 矩阵乘。
+- **对角 tile**（$i$、$j$ 同在一个 tile）：按同样的拆法，$\exp(g_s - g_j)$ 是 $\ge 1$ 的，16 步累计下来能有多大，取决于每步的 log-decay 有没有下界。Kimi Linear 的映射没有下界，所以对角 tile 只能对每一对位置 $(i, j)$ 单独用 FP32 算 $\exp(g_i - g_j)$，不走 Tensor Core。论文说这是块内计算的主要瓶颈。
 
 ## K3 的改动：下界衰减
 
@@ -377,7 +377,7 @@ $g_{\min} = -5$ 固定，$A_h$ 是每头一个的可学习 log 尺度，初始�
 
 **后果一：数值范围有界。** 每步 $\alpha > e^{-5} \approx 6.7\times10^{-3}$，16 步累计的 log-decay 在 $(-80, 0)$ 里，$\exp(g_s - g_j) < e^{80} \approx 5.5\times10^{34}$，在 BF16 的动态范围（最大约 $3.4\times10^{38}$）之内。于是对角 tile 也能拆成两个因子做 BF16 矩阵乘，Figure 3b 说的「去掉对角 tile 上逐对计算的路径」就是这个意思。$g_{\min} = -5$ 和 tile 宽度 16 是配套选的：$5 \times 16 = 80$ 正好卡在 BF16 指数范围以内。
 
-**后果二：记忆不会靠衰减被瞬间清空。** 一个通道靠衰减能做到的最快遗忘是每步剩 0.67%。真正需要精确擦除的时候，delta rule 的 $(I - \beta k k^\top)$ 还在。论文没有讨论这一点对表达能力的影响，只提了这种下界门在 RWKV-7、Griffin、HGRN2 里有先例。
+**后果二：衰减不能再一步清空记忆。** 一个通道靠衰减能做到的最快遗忘是每步剩 0.67%。真正需要精确擦除的时候，delta rule 的 $(I - \beta k k^\top)$ 还在。论文没有讨论这一点对表达能力的影响，只提了这种下界门在 RWKV-7、Griffin、HGRN2 里有先例。
 
 **后果三：$A_h$ 的作用变了。** 在负 softplus 里 $e^{A_h}$ 是纵向的尺度，直接决定衰减最快能有多快；在 scaled sigmoid 里它只能改横向的斜率，衰减的上限固定在 $g_{\min}$。
 
@@ -389,9 +389,9 @@ flash-linear-attention 的默认块大小是 64，Kimi Linear 的 FLOPs 分析�
 - **求逆。** 16×16 的逆用 Neumann 三轮就精确。64×64 要六轮，中间矩阵大 16 倍。
 - **指令形状。** 块内所有运算都落在 SM80 就有的 MMA 指令形状上，内核的数学部分不依赖 Hopper 专用指令。完整实现仍要 SM90 或更新，因为装载和存储路径用了 Hopper 的 TMA 和 STSM。
 
-块内计算按 token 并行，块间递推按序列串行、按头并行。融合在一个内核里，并行的部分要等串行的部分。FlashKDA 拆成两次 launch。Kernel 1 给每个 16-token 块的每个头分一个 CTA，算出块内的矩阵写到工作区，能把 GPU 占满。Kernel 2 每条序列每个头一个 CTA，四个 MMA warp 加一个装载 warp 和一个存储 warp，走块间递推，128×128 的状态以 BF16 常驻共享内存，更新用 FP32 FMA 再转回 BF16。仓库文档说拆分比融合原型端到端快至少 15%。两个阶段有各自的 launch 配置，可以分开调度和调优。
+块内计算按 token 并行，块间递推按序列串行、按头并行。如果融合在一个内核里，并行的部分就得等串行的部分。FlashKDA 拆成两次 launch。Kernel 1 给每个 16-token 块的每个头分一个 CTA，算出块内的矩阵写到工作区，能把 GPU 占满。Kernel 2 每条序列每个头一个 CTA，四个 MMA warp 加一个装载 warp 和一个存储 warp，负责块间递推，128×128 的状态以 BF16 常驻共享内存，更新用 FP32 FMA 再转回 BF16。仓库文档说拆分比融合原型端到端快至少 15%。两个阶段有各自的 launch 配置，可以分开调度和调优。
 
-下界作为一个 host 端常数进内核：
+下界以 host 端常数的形式传进内核：
 
 ```cpp
 // FlashKDA/csrc/flash_kda.cpp
@@ -400,11 +400,11 @@ float gate_scale = float(lower_bound * 1.4426950408889634);
 
 乘的是 $\log_2 e$，因为内核用以 2 为底的指数。
 
-**开源了什么。** 公开的只有 prefill 的前向，头维固定 128。在 `torch.inference_mode()` 下、输入为 BF16 且 `safe_gate` 打开时，FLA 会自动调用它。也就是说，只有用带下界的门才能走这条快路径。backward、decode 内核和 SM 级的上下文并行规划器没有公开。[第 7 篇](/2026/09/05/kimi-k3-07-systems/)讲三种执行形态时会再回到这里。
+**开源了什么。** 公开的只有 prefill 的前向，头维固定 128。在 `torch.inference_mode()` 下、输入为 BF16 且 `safe_gate` 打开时，FLA 会自动调用它。也就是说，只有用带下界的门才能走这条快路径。backward、decode 内核和 SM 级的上下文并行规划器没有公开。[第 7 篇](/2026/09/05/kimi-k3-07-systems/)讲训练、prefill、decode 各用什么内核时会再回到这里。
 
 ## 为什么 KDA 内核比通用 DPLR 快一倍
 
-上一篇提到 KDA 的转移是 $D - a_t b_t^\top$，且 $a_t = \beta_t k_t$、$b_t = k_t \odot \alpha_t$ 都绑在 $k_t$ 上。在 chunkwise 形式里这意味着：通用 DPLR 内核需要四张二级 tile 矩阵（$\mathbf{A}_{ab}, \mathbf{A}_{ak}, \mathbf{A}_{qb}, \mathbf{A}_{qk}$），KDA 只需要两张（$\mathbf{A}_{qk}, \mathbf{A}_{kk}$）；输出阶段 DPLR 的三项输出和两次状态更新，在 KDA 里合成一行输出和一次状态更新。Kimi Linear Figure 2 显示在 2K 到 64K 长度上 KDA 内核约为 DPLR 内核的 2 倍速度。K3 在此基础上做的 FlashKDA 内核放到第 7 篇。
+上一篇提到 KDA 的转移是 $D - a_t b_t^\top$，且 $a_t = \beta_t k_t$、$b_t = k_t \odot \alpha_t$ 都绑在 $k_t$ 上。在 chunkwise 形式里这意味着：通用 DPLR 内核需要四张二级 tile 矩阵（$\mathbf{A}_{ab}, \mathbf{A}_{ak}, \mathbf{A}_{qb}, \mathbf{A}_{qk}$），KDA 只需要两张（$\mathbf{A}_{qk}, \mathbf{A}_{kk}$）；输出阶段 DPLR 的三项输出和两次状态更新，在 KDA 里合成一行输出和一次状态更新。Kimi Linear Figure 2 显示，在 2K 到 64K 的长度上，KDA 内核的速度约为 DPLR 内核的 2 倍。K3 在此基础上做的 FlashKDA 内核放到第 7 篇。
 
 ## 训练、prefill、decode 各用哪种形式
 
@@ -419,10 +419,10 @@ HF 代码里 `mode = 'fused_recurrent' if use_cache and q_len == 1 else 'chunk'`
 ## 术语坑
 
 - **$\gamma^{i\to j}$ 的端点。** Kimi Linear 公式 (3) 把 $\gamma^{i\to j}$ 写成从 $k = i$ 起连乘到 $j$，但附录 B 的两个命题和公式 (8) 只有在「从 $k = i+1$ 起乘」时才成立（拿 $r = 1$ 验算：$P^1 = T^1$ 的秩 1 项前面没有 $\operatorname{Diag}(\alpha^1)$）。本文统一按后者写，$\gamma^{i\to j}$ 是「从位置 $i$ 走到位置 $j$ 经历的衰减」，$\gamma^{r\to r} = \mathbf{1}$。两种写法在 $\gamma^r$ 上一致。
-- **两个 $\mathbf{A}$。** 公式 (4) 的 $\mathbf{A}_{[t]}$ 是 $C\times C$ 的块内注意力矩阵，公式 (5) 的 $A_h$ 是每头的标量 log 尺度。上一篇 NoPE 那段的 $A_j = \operatorname{Diag}(\alpha_j)$ 又是第三个。
+- **两个 $\mathbf{A}$。** 公式 (4) 的 $\mathbf{A}_{[t]}$ 是 $C\times C$ 的块内注意力矩阵，公式 (5) 的 $A_h$ 是每头的标量 log 尺度。上一篇术语坑里 Kimi Linear 公式 (12) 的 $A_j = \operatorname{Diag}(\alpha_j)$ 又是第三个。
 - **16 和 64。** 公式里的 $C = 64$ 来自 Kimi Linear 的 FLOPs 分析和伪代码，那是 FLA 内核里 64 的块套 16 的二级 tile；FlashKDA 的块就是 16，K3 论文第一次把它写进正文。这一篇的公式对两种块大小都成立，只是 $C$ 不同。
 - **HF 权重里 `A_log` 的初始化**是 $\log(\mathrm{Uniform}(1,16))$，那是 Kimi Linear 的初始化写法留在代码里；K3 论文说 $A_h$ 初始化为 0。推理时无所谓，复现训练时以论文为准。
 
 ## 下一篇
 
-序列维度还剩四分之一：每四层一层的 Gated MLA。它负责 KDA 做不了的事，无损的全局内容检索。下一篇讲 MLA 的低秩压缩、K3 为什么敢让它完全不带位置编码、满秩输出门，以及 3:1 这个比例是怎么选出来的。
+序列维度还剩四分之一：每四层一层的 Gated MLA。它负责 KDA 做不了的事：无损的全局内容检索。下一篇讲 MLA 的低秩压缩、K3 为什么敢让它完全不带位置编码、满秩输出门，以及 3:1 这个比例是怎么选出来的。

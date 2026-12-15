@@ -17,7 +17,7 @@ draft: true
 
 ## 范围
 
-这个专栏关心的是**把大模型训练起来并跑得快**这件事，大致四块：
+这个专栏关心的是**怎么把大模型训起来、跑得快**，大致分四块：
 
 ```mermaid
 flowchart LR
@@ -28,7 +28,7 @@ flowchart LR
 
 ## 一个小例子：显存估算
 
-训练时每个参数大约要占多少字节？混合精度 + Adam 的经典估算是
+训练时每个参数大约要占多少字节？混合精度 + Adam 的经典估算是：
 
 $$
 \text{Bytes}/\text{param} \approx \underbrace{2}_{\text{fp16 权重}} + \underbrace{2}_{\text{fp16 梯度}} + \underbrace{4 + 4 + 4}_{\text{fp32 主权重 + m + v}} = 16

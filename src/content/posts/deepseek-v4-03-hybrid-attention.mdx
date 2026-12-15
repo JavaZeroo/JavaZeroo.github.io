@@ -27,9 +27,9 @@ import KvCacheBars from '../../components/v4/KvCacheBars.astro';
 
 <HcaCell />
 
-HCA 的压缩算子（公式 (20) – (23)）和 CSA 是同一种，两处不同：压缩率 $m' = 128$，不重叠。1M 上下文压完只剩 8192 条，128 个头对 8192 条 512 维向量做注意力，每 token 每层约 1 GFLOP，可以全看，所以没有 indexer。
+HCA 的压缩算子（公式 (20) – (23)）和 CSA 是同一种，两处不同：压缩率 $m' = 128$，不重叠。1M 上下文压完只剩 8192 条，128 个头对 8192 条 512 维向量做注意力，每 token 每层约 1 GFLOP，可以全部参与注意力，所以没有 indexer。
 
-为什么要有这样一层：CSA 每个 query 只看 1024 个块，是**有选择的精读**，选错了就看不到；HCA 每个 query 看全部历史的粗粒度摘要，是**无遗漏的粗读**。两者交错，每两层里总有一层保证全局信息不会因为 indexer 的误判而丢失。这和 Kimi K3 里「KDA 有损记忆 + MLA 无损检索」的 3:1 混合是同一类设计，只是 V4 的两种注意力都是 softmax、都有 KV cache，区别在粒度。
+为什么要有这样一层：CSA 每个 query 只看 1024 个块，是**有选择的精读**，选错了就看不到；HCA 每个 query 看全部历史的粗粒度摘要，是**无遗漏的粗读**。两者交错，每两层里总有一层能看到全部历史，全局信息不会因为 indexer 选错而丢失。这和 Kimi K3 里「KDA 有损记忆 + MLA 无损检索」的 3:1 混合是同一类设计，只是 V4 的两种注意力都是 softmax、都有 KV cache，区别在粒度。
 
 论文没有给 CSA / HCA 的消融，也没有解释为什么是 1:1 交错、为什么 Pro 的开头两层是 HCA 而 Flash 是纯滑窗。
 
@@ -40,7 +40,7 @@ HCA 的压缩算子（公式 (20) – (23)）和 CSA 是同一种，两处不同
 规则见[总览篇](/2026/09/05/deepseek-v4-00-overview/)。两点值得注意：
 
 - **最后一层是 CSA。** 交错从第 2 层开始，61 是奇数，最后落在偶数层 60 上。
-- **MTP 层是纯滑窗。** config 的 `compress_ratios` 最后一项是 0，官方代码 `MTPBlock(args.n_layers + layer_id)` 取到这一项。MTP 层预测下一个 token 的下一个，只用局部信息。
+- **MTP 层是纯滑窗。** config 的 `compress_ratios` 最后一项是 0，官方代码 `MTPBlock(args.n_layers + layer_id)` 取到这一项。MTP 层预测的是再往后一个 token，只用局部信息。
 
 ## 滑窗分支：为什么必须有
 
@@ -54,7 +54,7 @@ Flash 的前两层干脆只有滑窗分支。
 
 query 在展开成 128 头之后逐头做一次无权重的 RMSNorm，KV 那条 512 维向量也做 RMSNorm（有权重），都在 RoPE 之前。论文说目的是防止注意力 logit 爆炸。
 
-这一步在 V4 里比通常更重要，因为它和优化器绑定：Muon 的更新是正交化过的，每一步对权重矩阵的所有奇异方向推同样的距离，$W^{UQ}$ 和 $W^{KV}$ 会比 Adam 下更快地长大，logit 随之爆炸。Kimi K2 用 QK-Clip 事后压 $W_Q, W_K$ 的范数；V4 因为 q 和 kv 都归一化了，logit 的尺度被结构固定住，**不用 QK-Clip**（论文 §2.4）。第 6 篇再展开。
+这一步在 V4 里比通常更重要，因为它和优化器绑定：Muon 的更新经过正交化，每一步在权重矩阵的所有奇异方向上走同样的距离，$W^{UQ}$ 和 $W^{KV}$ 会比 Adam 下更快地长大，logit 随之爆炸。Kimi K2 用 QK-Clip 事后压 $W_Q, W_K$ 的范数；V4 因为 q 和 kv 都归一化了，logit 的尺度被结构固定住，**不用 QK-Clip**（论文 §2.4）。第 6 篇再展开。
 
 ## 部分 RoPE 与输出反旋转
 
@@ -62,7 +62,7 @@ query 在展开成 128 头之后逐头做一次无权重的 RMSNorm，KV 那条 
 
 **部分 RoPE。** query 的每个头和那条 KV 向量都只在最后 64 维加 RoPE（`qk_rope_head_dim = 64`），前 448 维不带位置。这是 MLA 的老做法：位置信息只需要一小部分维度承载。
 
-**问题：K = V 让输出带上了绝对位置。** 记 $R_j$ 是位置 $j$ 的旋转矩阵（作用在那 64 维上）。核心注意力对 rope 维的输出是
+**问题：K = V 让输出带上了绝对位置。** 记 $R_j$ 是位置 $j$ 的旋转矩阵（作用在那 64 维上）。核心注意力在带 RoPE 的那 64 维上的输出是
 
 $$
 \mathbf{o}_t = \sum_j \alpha_{t,j}\, R_j \mathbf{v}_j,
@@ -70,7 +70,7 @@ $$
 \alpha_{t,j} = \operatorname{softmax}_j\big((R_t \mathbf{q}_t)^\top (R_j \mathbf{k}_j)\big) = \operatorname{softmax}_j\big(\mathbf{q}_t^\top R_{j-t} \mathbf{k}_j\big).
 $$
 
-注意力权重 $\alpha_{t,j}$ 只依赖相对位置 $j - t$，这是 RoPE 的设计。但普通注意力里 V 不带 RoPE，输出是 $\sum \alpha \mathbf{v}_j$，干净的内容加权和。V4 里 V 就是 K，K 已经被旋转过了，所以输出里每一项都带着 $R_j$，也就是**绝对位置** $j$。同一段内容出现在序列的不同位置，注意力输出会不一样，模型学到的东西就和绝对位置绑定了，长度外推时尤其麻烦。
+注意力权重 $\alpha_{t,j}$ 只依赖相对位置 $j - t$，这是 RoPE 的设计。但普通注意力里 V 不带 RoPE，输出是 $\sum \alpha \mathbf{v}_j$，只是内容的加权和，不带位置。V4 里 V 就是 K，K 已经被旋转过了，所以输出里每一项都带着 $R_j$，也就是**绝对位置** $j$。同一段内容出现在序列的不同位置，注意力输出会不一样，模型学到的东西就和绝对位置绑定了，长度外推时尤其麻烦。
 
 **解法：把输出反向旋转回来。** RoPE 的旋转矩阵满足乘法关系：$R_a R_b = R_{a+b}$，$R_{-a} = R_a^{-1} = R_a^\top$。对输出乘 $R_{-t}$：
 
@@ -80,7 +80,7 @@ $$
 
 现在每个条目对输出的贡献是 $\mathbf{v}_j$ 被旋转了 $j - t$，只和相对距离有关。论文说的「对每个 $\mathbf{o}_{t,i}$ 的最后 64 维施加位置 $-i$ 的 RoPE」就是这一步。官方代码是 `apply_rotary_emb(o[..., -rd:], freqs_cis, inverse=True)`，`inverse` 取共轭。
 
-这个副作用甚至可以看成一个特性：普通注意力的输出完全不含位置，V4 的输出里带着「被取回的内容离我多远」，下游的 $W^{OA}$ 可以利用这个信息。
+反旋转之后，输出里仍留着相对距离。这甚至可以看成一个好处：普通注意力的输出完全不含位置，V4 的输出里带着「被取回的内容离我多远」，下游的 $W^{OA}$ 可以利用这个信息。
 
 **压缩条目的位置。** 压缩条目由 $2m$（或 $m'$）个 token 合成，它的「位置」取块的第一个 token（代码里 `freqs_cis[:cutoff:ratio]`），RoPE 在压缩、RMSNorm **之后**加，压缩时 $C^a, C^b$ 本身不带旋转。所以压缩是在无位置的表示上做的，位置只在条目层面加一次。
 
@@ -102,7 +102,7 @@ $$
 
 ## 1M 上下文下的开销
 
-**KV cache。** 一条压缩条目 512 维：64 维 rope 位存 BF16，448 维存 FP8，共 576 字节（忽略 scale）。indexer 的 key 128 维，按 FP8 算 128 字节。
+**KV cache。** 一条压缩条目 512 维：带 RoPE 的 64 维存 BF16，448 维存 FP8，共 576 字节（忽略 scale）。indexer 的 key 128 维，按 FP8 算 128 字节。
 
 | 层类型 | 每 token 摊到的字节 | 层数（Pro） | 1M token 合计 |
 |---|---|---|---|
@@ -113,15 +113,15 @@ $$
 
 <KvCacheBars />
 
-对照：BF16 GQA-8、头维 128、61 层的基线是 250 KB/token，1M 时 244 GiB，V4-Pro 是它的 2%，和论文一致。DeepSeek-V3.2 每 token 每层 576 维 latent 加 128 维索引 key，约 47 KB/token，V4 约是它的 11%，论文说 10%，差别在 scale 和 indexer 精度的记法。Flash 约 3.7 GiB。
+对照：BF16 GQA-8、头维 128、61 层的基线是 250 KB/token，1M 时 244 GiB，V4-Pro 是它的 2%，和论文一致。DeepSeek-V3.2 每 token 每层 576 维 latent 加 128 维索引 key，约 47 KB/token，V4 约是它的 11%，论文说 10%，差别在于是否计入 scale，以及 indexer 按什么精度算。Flash 约 3.7 GiB。
 
-**FLOPs。** 核心注意力每 token 每层（Pro）：CSA 看 1152 条，$2 \times 128 \times 1152 \times 512 = 151$ MFLOP；HCA 在 1M 时看 8320 条，1.09 GFLOP。61 层合计约 38 GFLOP，加上 CSA 的 indexer 打分 30 层 × 4.3 GFLOP（FP4）。V3.2 在 1M 时每层要对 2048 个 token 做 128 头 × 192 维的 QK 和 128 × 128 的 PV，加上对全部 1M token 的 indexer 打分，后者是 61 层 × $2 \times 64 \times 10^6 \times 128 \approx 1$ TFLOP。V4 把 indexer 的 $n$ 除以 4、层数减半，是 27% 这个数的主要来源。
+**FLOPs。** 核心注意力每 token 每层（Pro）：CSA 看 1152 条，$2 \times 128 \times 1152 \times 512 = 151$ MFLOP；HCA 在 1M 时看 8320 条，1.09 GFLOP。61 层合计约 38 GFLOP，加上 CSA 的 indexer 打分 30 层 × 4.3 GFLOP（FP4）。V3.2 在 1M 时每层要对 2048 个 token 做 128 头 × 192 维的 QK 和 128 × 128 的 PV，加上对全部 1M token 的 indexer 打分，后者是 61 层 × $2 \times 64 \times 10^6 \times 128 \approx 1$ TFLOP。V4 把 indexer 的 $n$ 除以 4，带 indexer 的层数也减半，这是 27% 这个数的主要来源。
 
 ## 术语坑
 
 - **$n_{\text{win}}$ 是 token 数，不是条目数。** 滑窗里的 128 条是未压缩的原始 KV。
 - **HCA 的「不重叠」和 CSA 的「重叠」是同一个 `Compressor` 类**，用 `compress_ratio == 4` 判断。
-- **sink 加在分母。** 不是一个可学习的 key，是一个常数 logit。
+- **sink 加在分母。** 不是一个可学习的 key，而是每个头一个不随输入变化的 logit。
 - **RoPE 的反旋转只作用在 64 维上。** 前 448 维本来就不带位置。
 - **YaRN 只在压缩层。** `original_max_position_embeddings = 65536`、`factor = 16`，对应训练时 64K 到 1M 的扩展。
 

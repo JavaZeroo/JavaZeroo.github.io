@@ -307,7 +307,7 @@ function compressed(kind:'csa'|'hca'|'csa2'){
   g.tensor(790,681,240,28,'未旋转 latent','1 条 × 512 维','kv');
   g.text(`窗口 ${span}，步长 ${ratio}${kind==='csa'?'，两半重叠':''}`,910,734,12.5);
   if(!hca){
-    g.panel(355,424,285,335,'索引器 · 在压缩条目上选位置','index');
+    g.panel(355,424,285,335,'indexer · 在压缩条目上选位置','index');
     g.text('query 来自共享的低秩表示',497,481,12.5,'index');
     g.tensor(388,554,220,65,v41?'从未旋转 latent 投影':'独立的 128 维压缩器','索引 Key：条目数 × 128','index',{rows:3});
     g.scores(385,675,220,'粗分数 → top-'+top,'输出压缩条目的编号','index',[1,3,5,7]);
@@ -370,8 +370,8 @@ function sharing(){
 function cache(){
   const g=new Drawing('cache','相同 1M 长度 · 全模型的全局 KV cache',
     '统一换算到 2²⁰ token；只比较缓存大小，不表示早期模型支持该上下文。横轴单位 GiB。',1100,610,
-    '只计随序列长度增长的全局 KV，不含权重、滑窗和压缩器状态。早期三项按 config 与 BF16 计算，后三项采用 V4.1 论文 Figure 1b 的生产缓存口径。');
-  const rows:[string,number,string][]=[['V1-7B · MHA',491520,'BF16，30 层'],['V1-67B · GQA',389120,'BF16，95 层'],['V3 · MLA',70272,'BF16，61 层'],['V3.2 · DSA',48068,'生产缓存口径'],['V4-Flash · CSA / HCA',3514,'生产缓存口径'],['V4.1-Flash · CSA2',890,'生产缓存口径']];
+    '只计随序列长度增长的全局 KV，不含权重、滑窗和压缩器状态。早期三项按 config 与 BF16 计算，后三项按 V4.1 论文 Figure 1b 的生产缓存格式算。');
+  const rows:[string,number,string][]=[['V1-7B · MHA',491520,'BF16，30 层'],['V1-67B · GQA',389120,'BF16，95 层'],['V3 · MLA',70272,'BF16，61 层'],['V3.2 · DSA',48068,'按生产缓存格式算'],['V4-Flash · CSA / HCA',3514,'按生产缓存格式算'],['V4.1-Flash · CSA2',890,'按生产缓存格式算']];
   for(const n of [0,100,200,300,400,500]){g.path(`M${320+n*1.2} 125V506`,'neutral',false,'axis');g.text(String(n),320+n*1.2,107,12);}
   rows.forEach(([name,bytes,note],i)=>{const y=146+i*60,val=bytes/1024;g.text(name,30,y+12,15,'neutral','start');g.text(note,30,y+34,12,'neutral','start');g.rect(320,y,val*1.2,29,i>3?'value':'q','solid',.75);g.text(`${val>=100?val.toFixed(0):val.toFixed(2)} GiB`,1070,y+21,15,'neutral','end');});
   g.notes=['模型层数与缓存精度不同；这张图比较实际模型，不是单个注意力算子的等配置消融。'];

@@ -38,7 +38,7 @@ const frames: OpFrame[] = [
   { title: 'MLA 仍计算全部位置', caption: '每条 KV 已被压缩，但当前 query 仍要对全部 N 条计算注意力。下一步要减少参与主计算的位置数。', show: [...main, 'dense'], items: 0, cache: '已有：全部主 KV；每条表示保持 MLA 格式' },
   { title: '为每个位置增加小 key', caption: '先给每个可见 token 生成一个 128 维索引 key。以后扫描这份小缓存，用较低成本判断哪些主 KV 值得读取。', show: [...main, 'dense', index[0]], add: [index[0]], items: 1, cur: [0], cache: '新增：索引 key 缓存；主 KV 继续保留' },
   { title: '让检索随当前 query 改变', caption: '当前 token 生成索引 query 和头权重 w。同一段历史会随当前问题改变排序，因此不能给每个位置一个固定重要性。', show: [...main, 'dense', ...index.slice(0, 2)], add: [index[1]], items: 2, cur: [1], cache: '索引 query 不同，选中的位置也可以不同' },
-  { title: '把多头响应合成一个分数', caption: '每个索引头与同一份小 key 做点积，经过 ReLU 后按 w 加权求和。每个位置只得到一个分数 I，不生成 value 输出。', show: [...main, 'dense', ...index.slice(0, 3)], add: [index[2]], items: 3, cur: [2], cache: '索引器仍扫描所有合法位置，但每次打分更便宜' },
+  { title: '把多头响应合成一个分数', caption: '每个索引头与同一份小 key 做点积，经过 ReLU 后按 w 加权求和。每个位置只得到一个分数 I，不生成 value 输出。', show: [...main, 'dense', ...index.slice(0, 3)], add: [index[2]], items: 3, cur: [2], cache: 'indexer 仍扫描所有合法位置，但每次打分更便宜' },
   { title: '用 top-k 选出位置下标', caption: '先屏蔽未来位置，再选得分最高的 k 项。此时只得到下标集合 S，下一步才把它接入主 MLA。', show: [...main, 'dense', ...index], add: ['topk'], items: 4, cur: [3], cache: '输出是位置下标；V3.2 每个 query 最多选 2048 项' },
   { title: '把选择结果接到主 MLA', caption: '主 MLA 只对 S 中的 KV 算自己的 QK、softmax 和 value 加权。索引分数只负责选谁；主注意力仍负责如何组合信息。', show: [...main, 'sparse', ...index], chg: ['sparse'], items: 5, cur: [4], cache: 'DSA = 原有 MLA 主路 + 新增索引与选择路径' },
 ];

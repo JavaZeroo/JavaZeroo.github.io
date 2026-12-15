@@ -18,13 +18,13 @@ import K3ArchDiagram from '../../components/k3/K3ArchDiagram.astro';
 import K3LayerStrip from '../../components/k3/K3LayerStrip.astro';
 import SublayerChain from '../../components/k3/SublayerChain.astro';
 
-这个连载配合 [Kimi K3 技术报告](https://arxiv.org/abs/2607.24653)的 §2 "Model Architecture" 一起读。论文这一节只有八页，但每个模块背后都有一篇单独的论文，K3 又在每个模块上做了自己的改动。开篇先不进任何细节，只做三件事：把整个模型画成一张图，把层数和维度对上，告诉你后面每一篇在图上的哪个位置。
+这个连载配合 [Kimi K3 技术报告](https://arxiv.org/abs/2607.24653)的 §2 "Model Architecture" 一起读。论文这一节只有八页，但每个模块背后都有一篇单独的论文，K3 又在每个模块上做了自己的改动。开篇先不讲细节，只做三件事：把整个模型画成一张图，把层数和维度对上，告诉你后面每一篇在图上的哪个位置。
 
 :::note{type="info"}
-**2026-11-12 补充：** K3.1 Pro 把原来 24 层 Gated MLA 换成了 Gated DSA，69 层 KDA 和其他主干模块的结构配置沿用 K3。[第 11 篇](/2026/11/12/kimi-k3-11-k31-dsa/)从公开配置、vLLM 和 SGLang 代码展开分析。本篇的图表仍描述原版 K3。
+**2026-11-12 补充：** K3.1 Pro 把原来的 24 层 Gated MLA 换成了 Gated DSA，69 层 KDA 和其他主干模块沿用 K3 的配置。[第 11 篇](/2026/11/12/kimi-k3-11-k31-dsa/)从公开配置、vLLM 和 SGLang 代码展开分析。本篇的图表仍描述原版 K3。
 :::
 
-## 三句话版本
+## 参数规模与三个维度上的结构改动
 
 Kimi K3 是一个 **2.78T 总参数、104.2B 激活参数**的 MoE 模型，**93 层**，训练上下文 **1M token**，原生支持图像和视频输入。
 
@@ -36,7 +36,7 @@ Kimi K3 是一个 **2.78T 总参数、104.2B 激活参数**的 MoE 模型，**93
 | **深度** | 层之间 | Attention Residuals（AttnRes） | Attention Residuals（2603.15031） |
 | **宽度** | 通道之间 | Stable LatentMoE | LatentMoE（2601.18089）+ K3 为训练稳定加的三个改动 |
 
-再加上输入端的视觉编码器 MoonViT-V2 和一个投影层，以及优化器 Per-Head Muon。论文的说法是，这些结构改动加上数据和训练配方的改进，让整体 scaling efficiency 相对 Kimi K2 提升了约 2.5 倍。省下的算力花在了哪里，论文也给了答案：5100 万个 microVM 沙箱里的 agentic RL，[第 10 篇](/2026/09/05/kimi-k3-10-rl-serving/)会讲到。
+此外还有输入端的视觉编码器 MoonViT-V2 和一个投影层，以及优化器 Per-Head Muon。论文的说法是，这些结构改动加上数据和训练配方的改进，让整体 scaling efficiency 相对 Kimi K2 提升了约 2.5 倍。省下的算力花在了哪里，论文也给了答案：5100 万个 microVM 沙箱里的 agentic RL，[第 10 篇](/2026/09/05/kimi-k3-10-rl-serving/)会讲到。
 
 ## 总图
 
@@ -47,11 +47,11 @@ Kimi K3 是一个 **2.78T 总参数、104.2B 激活参数**的 MoE 模型，**93
 怎么读这张图：
 
 - **中间那条粗竖线是残差流。** 在普通 Transformer 里它就是 $h_l$，一路往下加。在 K3 里它叫 prefix sum，只在一个 12 层的块内部起普通残差的作用，块与块之间靠 AttnRes 连接。
-- **每个子层前面有一个 α。** 这是 Attention Residuals 算子：它拿本子层专属的一个可学习向量 $w_l$ 当 query，对左边那一列「来源」做 softmax 加权求和，得到子层的输入。来源是词嵌入、之前每个块的输出之和、以及当前块已经算完的部分。一层里有两个 α，注意力前一个，FFN 前一个。
-- **子层只有四种。** KDA 和 Gated MLA 是两种注意力，Stable LatentMoE 是 FFN，第一层的 FFN 是唯一的例外，是一个稠密的 FFN。
+- **每个子层前面有一个 α。** 这是 Attention Residuals 算子：它用本子层自己的一个可学习向量 $w_l$ 当 query，对左边那一列「来源」做 softmax 加权求和，得到子层的输入。来源是词嵌入、之前每个块的输出之和，以及当前块已经算完的部分。一层里有两个 α，注意力前一个，FFN 前一个。
+- **子层只有四种。** KDA 和 Gated MLA 是两种注意力，Stable LatentMoE 是 FFN，第四种是第 1 层的稠密 FFN，全模型只有这一个。
 - **虚线框里的四行重复 23 次。** 三层 KDA 接一层 Gated MLA，每层注意力后面都跟一个 LatentMoE。加上开头的第 1 层和收尾的第 93 层，正好 93 层。
 - **顶部是输入。** 文本 token 走 embedding，图像和视频走 MoonViT-V2，经过 2×2 pixel-shuffle 把 token 数除以 4，再由一个两层 MLP 投影到 7168 维，和文本 token 交错后进同一条主干。
-- **底部是输出。** 最后一次 AttnRes 把所有块的输出聚合起来，过 RMSNorm 和 LM head。预训练时还挂了一个 MTP 层，部署时被微调成投机解码的 draft。
+- **底部是输出。** 最后一次 AttnRes 把所有块的输出聚合起来，过 RMSNorm 和 LM head。预训练时还挂了一个 MTP 层，部署时把它微调成投机解码的 draft。
 
 ## 93 层怎么排
 
@@ -63,7 +63,7 @@ $$
 \underbrace{[\text{KDA},\ \text{KDA},\ \text{KDA},\ \text{MLA}]\times 23}_{92\ \text{层}}\ +\ \underbrace{\text{MLA}}_{\text{第 93 层}}
 $$
 
-所以 KDA 有 69 层，Gated MLA 有 24 层。config 里的 `full_attn_layers` 就是 4, 8, …, 92 再加一个 93。末尾多放一层全局注意力是刻意的，论文说是为了保证最后一层一定是全局注意力。
+所以 KDA 有 69 层，Gated MLA 有 24 层。config 里的 `full_attn_layers` 就是 4, 8, …, 92 再加一个 93。末尾多放的这一层是有意安排的：论文说要保证最后一层一定是全局注意力。
 
 每一层注意力后面都跟一个 FFN，93 层就是 186 个子层。第 1 层的 FFN 是稠密的（`first_k_dense_replace = 1`），中间维 33792，这和 DeepSeek-V3、Kimi K2 的习惯一样。其余 92 层都是 Stable LatentMoE。
 
@@ -101,7 +101,7 @@ config.json 里值得先记住的几个数，后面每一篇都会用到：
 | `hidden_size` | 7168 | 主干宽度 $d$ |
 | `num_attention_heads` / `head_dim` | 96 / 128 | KDA 和 MLA 共用的头数与头维 |
 | `q_lora_rank` / `kv_lora_rank` | 1536 / 512 | MLA 的 query 低秩和 KV latent 维 |
-| `qk_nope_head_dim` / `qk_rope_head_dim` / `v_head_dim` | 128 / 64 / 128 | MLA 每头的维度。64 维的 rope 位保留了，但不加旋转 |
+| `qk_nope_head_dim` / `qk_rope_head_dim` / `v_head_dim` | 128 / 64 / 128 | MLA 每头的维度。64 维的 RoPE 部分保留了，但不做旋转 |
 | `mla_use_nope` | true | MLA 层不用任何位置编码 |
 | `gate_lower_bound` | −5.0 | KDA 衰减的下界，K3 的改动之一 |
 | `use_full_rank_gate` / `mla_use_output_gate` | true / true | 两种注意力的输出门都是满秩的 |
@@ -124,7 +124,7 @@ config.json 里值得先记住的几个数，后面每一篇都会用到：
 
 **KDA。** 输入 7168 维。q、k、v 各自经过一个线性层到 96×128 = 12288 维，再过一个核大小为 4 的因果短卷积和 Swish，q 和 k 再做 L2 归一化。每个头一个标量 $\beta_t$（7168 → 96，sigmoid），每个头一个 128 维的衰减向量 $\alpha_t$，由低秩投影 7168 → 128 → 12288 加每头偏置产生。每个头维护一个 128×128 的状态矩阵。输出先做逐头 RMSNorm，乘一个满秩 sigmoid 门（7168 → 12288），再经 $W_o$ 回到 7168 维。
 
-**Gated MLA。** query 走 1536 维低秩，展开成 96 个头、每头 128 + 64 维。key/value 压成一个 512 维 latent 加 64 维所有头共享的分量，KV cache 每 token 每层只存这 576 个数。每头 value 128 维。没有位置编码。输出乘满秩 sigmoid 门再经 $W_o$ 回到 7168 维。
+**Gated MLA。** query 走 1536 维低秩，展开成 96 个头、每头 128 + 64 维。key/value 压成一个 512 维 latent，外加一个所有头共享的 64 维分量，KV cache 每 token 每层只存这 576 个数。每头 value 128 维。没有位置编码。输出乘满秩 sigmoid 门再经 $W_o$ 回到 7168 维。
 
 **Stable LatentMoE。** router 在 7168 维上打 896 个 sigmoid 分数，加偏置选 top-16 后归一化。token 先被一个共享的下投影压到 3584 维，16 个 expert 在 3584 维空间里各算一个 3584 → 3072 → 3584 的 SiTU-GLU，加权求和，过 RMSNorm，再由一个共享的上投影回到 7168 维。旁边并联两个全宽的 shared expert，代码里合成了一个 7168 → 6144 → 7168 的 MLP。
 
@@ -134,7 +134,7 @@ config.json 里值得先记住的几个数，后面每一篇都会用到：
 
 ## 阅读地图
 
-每一篇对应论文的一个小节，标题后面括号里是它在总图上点亮的部分。
+每一篇对应论文的一个小节，最后一列是它在论文里的位置。
 
 | 篇 | 讲什么 | 对应论文 |
 |---|---|---|
@@ -146,7 +146,7 @@ config.json 里值得先记住的几个数，后面每一篇都会用到：
 | 5 | 宽度：[Stable LatentMoE](/2026/09/05/kimi-k3-05-stable-latentmoe/)。在 latent 空间里跑 expert，RMSNorm、SiTU-GLU、Quantile Balancing 三个为训练稳定做的改动 | §2.3，附录 B/C/D |
 | 6 | [输入端与零件](/2026/09/05/kimi-k3-06-vision-and-parts/)：MoonViT-V2、投影、MTP 层、Per-Head Muon | §2.4，§2.5，§4.1.4 |
 | 7 | [三个新模块带来的系统改动](/2026/09/05/kimi-k3-07-systems/)：FlashKDA、KDA 的上下文并行、支持 KDA 的前缀缓存 | §5.1，§5.4 |
-| 8 | [训练并行：MoonEP 与四类等待](/2026/09/05/kimi-k3-08-parallel-moonep/)。MoonEP 的 E/R 冗余定理、四类等待、ViT 塞进流水线气泡 | §5.2.1，§5.2.3，附录 E |
+| 8 | [训练并行：MoonEP 与四类等待](/2026/09/05/kimi-k3-08-parallel-moonep/)。MoonEP 的 E/R 冗余定理、四类等待、把 ViT 放进流水线气泡 | §5.2.1，§5.2.3，附录 E |
 | 9 | [显存：把 2.8T 塞进 GPU](/2026/09/05/kimi-k3-09-memory/)。每卡显存账本，六个技巧各搬走哪一行 | §5.2.2 |
 | 10 | [RL 与服务中的状态管理](/2026/09/05/kimi-k3-10-rl-serving/)。外部 KV 池、参考模型借用梯度缓冲、沙箱、集群级调度 | §5.3，§5.4.3 |
 | 11 | [K3.1 Pro 的 Gated DSA](/2026/11/12/kimi-k3-11-k31-dsa/)：索引器、top-2048、稀疏 MLA、输出门与缓存 | K3.1 发布配置与 vLLM / SGLang 实现 |

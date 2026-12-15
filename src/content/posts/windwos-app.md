@@ -40,21 +40,21 @@ tags:
 
 ## [PowerToys](https://docs.microsoft.com/en-us/windows/powertoys/install)
 
-## [Diskitude](https://madebyevan.com/diskitude/):只有10kb的磁盘分析工具
+## [Diskitude](https://madebyevan.com/diskitude/)：只有 10KB 的磁盘分析工具
 
 ![Diskitude](../../assets/images/windows_app/Diskitude.jpg)
 
 - 非常必要！！！
-- 很小巧，磁盘满的时候可以用这个删除大文件
+- 很小巧，磁盘满了的时候可以用它找出大文件删掉
 
 
 ### 使用方法
 
 1. 双击打开
-2. 选择磁盘or文件夹
-3. 左键打开文件夹，右键在Diskitude内拓展。
+2. 选择磁盘或文件夹
+3. 左键打开文件夹，右键在 Diskitude 内展开。
 
-## [Starship](https://starship.rs/):比oh-my-posh更好用的windows terminal美化软件
+## [Starship](https://starship.rs/)：比 oh-my-posh 更好用的 Windows Terminal 美化工具
 
 ![配置截图](../../assets/images/windows_app/starship.png)
 
@@ -62,28 +62,28 @@ tags:
 
 ## [Auto Dark Mode](https://github.com/AutoDarkMode/Windows-Auto-Night-Mode)
 
-配合[Wallpaper Engine\(壁纸引擎\)](https://www.wallpaperengine.io)可以实现自动切换动态壁纸
+配合[Wallpaper Engine\(壁纸引擎\)](https://www.wallpaperengine.io)，可以实现动态壁纸自动切换
 
 ## [Start All Back](https://www.startallback.com/)
 
 ![软件截图](../../assets/images/windows_app/Start_All_Back.png)
 
-想要Win11的动画，又想要win10的菜单🥰 (小孩子才做选择，成年人全都要
+既想要 Win11 的动画，又想要 Win10 的菜单🥰（小孩子才做选择，成年人全都要）
 
 ## [Eagle](https://en.eagle.cool/)
 
-~~这辈子买过最亏的软件。素材管理不如直接文件夹，对我来说唯一有点用的可能就是字体管理了。~~
+~~这辈子买过最亏的软件。拿来管理素材还不如直接用文件夹，对我来说唯一有点用的可能就是字体管理了。~~
 
 
 # 😍 娱乐
 
-听歌、电影、打游戏
+听歌、看电影、打游戏
 
 ## [PotPlayer](https://potplayer.daum.net/)：最强播放器不接受反驳
 
 需要手动配置。待补充
 
 ## [Spotify](https://www.spotify.com/us/download/windows/)：国外音乐流媒体软件
-具体教程可看我b站视频  
+具体教程可以看我的 B 站视频：
 
 <iframe src="https://player.bilibili.com/player.html?aid=847083862&bvid=BV1s54y1775x&cid=380562046&page=1" scrolling="no" border="0" frameborder="no" framespacing="0" allowfullscreen="true"> </iframe>

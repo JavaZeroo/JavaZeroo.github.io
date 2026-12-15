@@ -31,13 +31,13 @@ const sparseEdges = [
   <section class="dsa-training-stage" aria-label="阶段 A 稠密热身">
   <header><strong>A · 稠密热身</strong><span>1000 步 · 约 2.1B token</span></header>
   <FlowDiagram id="dsa-warmup" viewBox="0 0 330 290" minWidth={0} fontScale={1.35} nodes={warmNodes} edges={warmEdges}
-    label="阶段 A：冻结稠密主模型，全局 KL 只训练索引器"
+    label="阶段 A：冻结稠密主模型，全局 KL 只训练 indexer"
     caption="先学会选择：教师覆盖全部合法历史。" />
   </section>
   <section class="dsa-training-stage" aria-label="阶段 B 稀疏继续训练">
   <header><strong>B · 稀疏继续训练</strong><span>15000 步 · 约 943.7B token</span></header>
   <FlowDiagram id="dsa-sparse" viewBox="0 0 355 290" minWidth={0} fontScale={1.35} nodes={sparseNodes} edges={sparseEdges}
-    label="阶段 B：主模型由语言损失训练，索引器由选中集合内 KL 训练，输入和教师 detach"
+    label="阶段 B：主模型由语言损失训练，indexer 由选中集合内 KL 训练，输入和教师 detach"
     caption="再适应稀疏输入：虚线教师不传梯度。" />
   </section>
 </div>

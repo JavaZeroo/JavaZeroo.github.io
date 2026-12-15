@@ -7,14 +7,14 @@ import SvgTex from '../figures/SvgTex.astro';
 import { texMix } from '../figures/tex';
 const tiers = [
   { y: 30, label: 'GPU HBM', sub: '最快、最小', kind: 't0' },
-  { y: 120, label: 'CPU DRAM', sub: '外部 KV 池住这里', kind: 't1' },
-  { y: 210, label: 'NVMe', sub: '训练态在 rollout 期间的落脚点', kind: 't2' },
+  { y: 120, label: 'CPU DRAM', sub: '外部 KV 池放在这里', kind: 't1' },
+  { y: 210, label: 'NVMe', sub: '训练状态在 rollout 期间暂存到这里', kind: 't2' },
 ];
 const items = [
   // 每个状态：在 GPU 层的方块 + 往下搬的箭头和触发条件
   { x: 200, w: 150, label: '活跃解码的 KV 块', sub: '留在 GPU', down: null },
   { x: 380, w: 170, label: '闲置的可复用前缀', sub: 'MLA KV + KDA checkpoint', down: { to: 1, when: '被驱逐时才写回（write-back）', back: '下次复用前预取' } },
-  { x: 580, w: 150, label: '权重 + 优化器状态', sub: '训练一轮结束后', down: { to: 2, when: '下到 NVMe，腾出 DRAM', back: 'rollout 结束后回来' } },
+  { x: 580, w: 150, label: '权重 + 优化器状态', sub: '训练一轮结束后', down: { to: 2, when: '卸到 NVMe，腾出 DRAM', back: 'rollout 结束后搬回' } },
   { x: 760, w: 170, label: '参考模型权重', sub: '本来放不下 GPU', down: { to: 1, when: '常驻 CPU', back: '按 chunk 流进梯度缓冲的槽位' } },
 ];
 ---
@@ -46,7 +46,7 @@ const items = [
       </g>
     ))}
   </svg>
-  <figcaption set:html={texMix('1M 上下文 RL 里四种状态的住处。实线是往下搬，虚线是搬回来。KV 块只在被驱逐时写回 DRAM 池，KDA 的状态和对应的 MLA KV 块一起搬，生命周期对齐；训练态在 rollout 期间让位给 KV 池，下到 NVMe。')} />
+  <figcaption set:html={texMix('1M 上下文 RL 里四种状态存放在哪一层。实线是往下搬，虚线是搬回来。KV 块只在被驱逐时写回 DRAM 池，KDA 的状态和对应的 MLA KV 块一起搬，生命周期对齐；训练状态在 rollout 期间腾出 DRAM 给 KV 池，卸到 NVMe。')} />
 </figure>
 
 <style>
