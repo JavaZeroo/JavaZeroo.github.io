@@ -1,0 +1,156 @@
+---
+/**
+ * apply_overrides() 工作原理与节点级冲突检测图。
+ * 上半部分：四步流水线（解析导入 → 原始树收集 claims → 节点级冲突检查 → 一次性替换不重遍历）。
+ * 下半部分：三种典型场景对照（同类不同层共存 ✅ / 同节点重叠 ❌ / 祖先-后代重叠 ❌）。
+ */
+---
+
+<figure class="tt-ov">
+  <svg viewBox="0 0 940 364" role="img" aria-label="apply_overrides 流水线与节点级冲突检测示意图" style="min-width:680px">
+    <defs>
+      <marker id="tt-ov-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" />
+      </marker>
+    </defs>
+
+    <!-- 上半部分：四步流水线 -->
+    <rect class="ov-band" x="16" y="14" width="908" height="114" rx="12" />
+    <text class="ov-band-lbl" x="30" y="34">apply_overrides() 执行流程：先收齐再替换，绝不重遍历产物（因此顺序无关）</text>
+
+    <g class="ov-step">
+      <rect x="30" y="48" width="194" height="64" rx="8" />
+      <text class="t" x="127" y="71" text-anchor="middle">1. 按 module.func 激活</text>
+      <text class="s" x="127" y="90" text-anchor="middle">只启被点名的函数</text>
+      <text class="s" x="127" y="104" text-anchor="middle">拒绝隐式全表生效</text>
+    </g>
+
+    <path class="ov-arr" d="M224 80 H 256" marker-end="url(#tt-ov-arrow)" />
+
+    <g class="ov-step">
+      <rect x="258" y="48" width="194" height="64" rx="8" />
+      <text class="t" x="355" y="71" text-anchor="middle">2. 原始树收集 claims</text>
+      <text class="s" x="355" y="90" text-anchor="middle">traverse(target_cls)</text>
+      <text class="s" x="355" y="104" text-anchor="middle">按 exact 与 fqns 过滤</text>
+    </g>
+
+    <path class="ov-arr" d="M452 80 H 484" marker-end="url(#tt-ov-arrow)" />
+
+    <g class="ov-step chk">
+      <rect x="486" y="48" width="194" height="64" rx="8" />
+      <text class="t" x="583" y="71" text-anchor="middle">3. 节点级冲突检查</text>
+      <text class="s" x="583" y="90" text-anchor="middle">查同节点 &amp; 祖先-后代</text>
+      <text class="s" x="583" y="104" text-anchor="middle">任一命中直接报错</text>
+    </g>
+
+    <path class="ov-arr" d="M680 80 H 712" marker-end="url(#tt-ov-arrow)" />
+
+    <g class="ov-step done">
+      <rect x="714" y="48" width="196" height="64" rx="8" />
+      <text class="t" x="812" y="71" text-anchor="middle">4. 一次性替换 + 复检</text>
+      <text class="s" x="812" y="90" text-anchor="middle">factory(cfg, **kwargs)</text>
+      <text class="s" x="812" y="104" text-anchor="middle">折叠日志 · 重跑 __post_init__</text>
+    </g>
+
+    <!-- 下半部分：三张冲突判定卡片 -->
+    <text class="ov-sec-lbl" x="22" y="158">第 3 步冲突判定规则（按节点，不按类）：</text>
+
+    <!-- 卡片 1：共存 -->
+    <g class="ov-card ok">
+      <rect x="16" y="170" width="290" height="176" rx="10" />
+      <rect class="badge" x="28" y="182" width="76" height="22" rx="11" />
+      <text class="badge-t" x="66" y="197" text-anchor="middle">允许共存</text>
+      <text class="ct" x="114" y="198">同类不同节点</text>
+
+      <rect class="pill a" x="30" y="218" width="262" height="36" rx="6" />
+      <text class="pt" x="161" y="234" text-anchor="middle">Override A → RMSNorm.Config</text>
+      <text class="ps" x="161" y="248" text-anchor="middle">fqns = ["*.layers.0.*"]</text>
+
+      <rect class="pill b" x="30" y="264" width="262" height="36" rx="6" />
+      <text class="pt" x="161" y="280" text-anchor="middle">Override B → RMSNorm.Config</text>
+      <text class="ps" x="161" y="294" text-anchor="middle">fqns = ["*.layers.1.*"]</text>
+
+      <text class="cs" x="161" y="328" text-anchor="middle">命中节点互不相交，可按层 A/B 测试</text>
+    </g>
+
+    <!-- 卡片 2：同节点冲突 -->
+    <g class="ov-card err">
+      <rect x="325" y="170" width="290" height="176" rx="10" />
+      <rect class="badge" x="337" y="182" width="76" height="22" rx="11" />
+      <text class="badge-t" x="375" y="197" text-anchor="middle">直接报错</text>
+      <text class="ct" x="423" y="198">同一节点被认领两次</text>
+
+      <rect class="pill a" x="339" y="218" width="262" height="34" rx="6" />
+      <text class="pt" x="470" y="239" text-anchor="middle">A 认领 model.layers.0.norm</text>
+
+      <rect class="pill b" x="339" y="266" width="262" height="34" rx="6" />
+      <text class="pt" x="470" y="287" text-anchor="middle">B 认领 model.layers.0.norm</text>
+
+      <text class="cs" x="470" y="322" text-anchor="middle">(id(parent), attr) 相同</text>
+      <text class="cs" x="470" y="337" text-anchor="middle">必须收窄 fqns 让两者不重叠</text>
+    </g>
+
+    <!-- 卡片 3：祖先-后代冲突 -->
+    <g class="ov-card err">
+      <rect x="634" y="170" width="290" height="176" rx="10" />
+      <rect class="badge" x="646" y="182" width="76" height="22" rx="11" />
+      <text class="badge-t" x="684" y="197" text-anchor="middle">直接报错</text>
+      <text class="ct" x="732" y="198">祖先与后代嵌套重叠</text>
+
+      <rect class="pill a" x="648" y="218" width="262" height="34" rx="6" />
+      <text class="pt" x="779" y="239" text-anchor="middle">A：model.layers.0.feed_forward</text>
+
+      <rect class="pill b" x="648" y="266" width="262" height="34" rx="6" />
+      <text class="pt" x="779" y="287" text-anchor="middle">B：...feed_forward.routed_experts.w13</text>
+
+      <text class="cs" x="779" y="322" text-anchor="middle">b.fqn.startswith(a.fqn + ".") 命中</text>
+      <text class="cs" x="779" y="337" text-anchor="middle">拒绝猜测先后顺序或静默丢弃子覆盖</text>
+    </g>
+  </svg>
+  <figcaption>
+    <code>apply_overrides()</code> 在修改前先扫完原始树，再按节点做同位与嵌套冲突检查，确保替换结果与 <code>override.imports</code> 的书写顺序无关。
+  </figcaption>
+</figure>
+
+<style>
+  .tt-ov {
+    margin: 1.8rem 0;
+    padding: 0.9rem 0.8rem 0.7rem;
+    border: 1px solid var(--border);
+    border-radius: var(--r);
+    background: var(--surface);
+    overflow-x: auto;
+  }
+  .tt-ov svg { display: block; width: 100%; height: auto; font-family: var(--font-sans); }
+  .tt-ov marker path { fill: var(--cat-amber); }
+
+  .ov-band { fill: none; stroke: var(--border-2); stroke-width: 1.2; stroke-dasharray: 6 5; }
+  .ov-band-lbl, .ov-sec-lbl { fill: var(--muted); font-size: 11px; font-weight: 600; }
+  .ov-arr { fill: none; stroke: var(--cat-amber); stroke-width: 1.6; }
+
+  .ov-step rect { fill: color-mix(in srgb, var(--cat-amber) 12%, var(--bg-2)); stroke: var(--cat-amber); stroke-width: 1.5; }
+  .ov-step.chk rect { fill: color-mix(in srgb, var(--cat-rose) 12%, var(--bg-2)); stroke: var(--cat-rose); }
+  .ov-step.done rect { fill: color-mix(in srgb, var(--cat-emerald) 13%, var(--bg-2)); stroke: var(--cat-emerald); }
+  .ov-step .t { fill: var(--text); font-size: 12px; font-weight: 600; }
+  .ov-step .s { fill: var(--text-2); font-size: 10px; }
+
+  .ov-card > rect:first-child { fill: var(--bg-2); stroke-width: 1.4; }
+  .ov-card.ok > rect:first-child { stroke: var(--cat-emerald); }
+  .ov-card.err > rect:first-child { stroke: var(--cat-rose); }
+
+  .ov-card.ok .badge { fill: color-mix(in srgb, var(--cat-emerald) 18%, transparent); stroke: var(--cat-emerald); stroke-width: 1; }
+  .ov-card.ok .badge-t { fill: var(--cat-emerald); font-size: 10.5px; font-weight: 700; }
+  .ov-card.err .badge { fill: color-mix(in srgb, var(--cat-rose) 18%, transparent); stroke: var(--cat-rose); stroke-width: 1; }
+  .ov-card.err .badge-t { fill: var(--cat-rose); font-size: 10.5px; font-weight: 700; }
+
+  .ov-card .ct { fill: var(--text); font-size: 12px; font-weight: 600; }
+  .ov-card .cs { fill: var(--text-2); font-size: 10.2px; }
+
+  .pill { stroke-width: 1.1; }
+  .pill.a { fill: color-mix(in srgb, var(--cat-indigo) 12%, var(--surface)); stroke: var(--cat-indigo); }
+  .pill.b { fill: color-mix(in srgb, var(--cat-cyan) 12%, var(--surface)); stroke: var(--cat-cyan); }
+  .pt { fill: var(--text); font-size: 10.5px; font-weight: 600; }
+  .ps { fill: var(--text-2); font-size: 9.8px; }
+
+  figcaption { margin-top: 0.7rem; font-size: 0.88rem; color: var(--text-2); line-height: 1.6; text-align: center; }
+</style>

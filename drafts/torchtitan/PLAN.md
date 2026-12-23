@@ -10,7 +10,7 @@
 
 | # | 文件 | 标题 | 所属章节 | 对应源码目录 | 主要图 | 状态 |
 |---|---|---|---|---|---|---|
-| 1 | `torchtitan-01-override-and-transform` | Override 与 Transform：不改核心代码怎么改模型和算子 | 配置与扩展 | `config/{configurable,loader,override}.py`、`config/transform/`、`config/validation.py` | 专栏总图 `TorchTitanArchDiagram`、启动流水线 `ConfigPipeline`、Transform 依赖冲突图 `TransformDag`、CP 配置树改写图 `CpTransformTree` | 已写 |
+| 1 | `torchtitan-01-override-and-transform` | Override 与 Transform：不改核心代码怎么改模型和算子 | 配置与扩展 | `config/{configurable,loader,override}.py`、`config/transform/`、`config/validation.py` | `TorchTitanArchDiagram`、`ConfigTreeBridge`、`ConfigPipeline`、`TransformDag`、`CpTransformTree`、`OverrideMechanism` | 已写 |
 | 2 | `torchtitan-02-config-and-recipes` | Python Recipe 与 `Configurable`：为什么删掉通用 CLI 参数 | 配置与扩展 | `config/{configurable,loader,configs,validation}.py`、`torchtitan_recipes/` | `Configurable` 生命周期与校验层次图 | 待写 |
 | 3 | `torchtitan-03-module-and-sharding` | `Module` 协议、`ShardingConfig` 与 `spmd_types`：告别模型专属 `parallelize_fn` | 模块与并行 | `models/base/{module,sharding,model}.py`、`distributed/spmd_types.py` | `Module._parallelize()` 状态分布与边界检查图 | 待写 |
 | 4 | `torchtitan-04-storage-sharding-and-remat` | 存储分片（FSDP / FlexShard）与激活重算（ActivationRemat） | 模块与并行 | `distributed/{fsdp,flex_shard,storage_sharding,activation_remat}` | 参数生命周期与 remat 区域匹配图 | 待写 |
@@ -45,9 +45,11 @@
 | 组件名 | 表达的机制 | 复用方式 |
 |---|---|---|
 | `TorchTitanArchDiagram.astro` | TorchTitan 软件分层总架构图（Recipe/Config → Transform → Override → `build()`/`_parallelize()` → Engine/Checkpoint），支持 `highlight` 与可点击 `LINKS` | 全专栏每篇开头复用 |
+| `ConfigTreeBridge.astro` | `build()` 前纯 Python `Trainer.Config` 树到 `build()` 后 `nn.Module` 与 `Module._parallelize()` 的映射对照图 | 第 1 篇 |
 | `ConfigPipeline.astro` | 一次启动中 Transform 与 Override 的完整时间线、作用域差异（`model` vs 整棵 `Trainer.Config`）与 `__post_init__` 校验点（基于 `FlowDiagram`） | 第 1 篇 |
 | `TransformDag.astro` | `relations.py` 内置的 5 条先后边与 5 对互斥冲突边，展示 `TransformRelations` 如何自动排序与拒错（手绘 SVG） | 第 1 篇 |
 | `CpTransformTree.astro` | `ContextParallelTransform` 遍历多模态/混合注意力配置树：跳过 `vision_encoder`、按表替换 `InnerAttention`、修正 MLA `wkv_b` 分片（手绘 SVG） | 第 1 篇 |
+| `OverrideMechanism.astro` | `apply_overrides()` 四步流水线与节点级冲突检测三场景对照（同类不同节点共存 / 同节点报错 / 祖先-后代报错） | 第 1 篇 |
 
 ## 3. 本连载不讲什么
 
