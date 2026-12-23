@@ -2,6 +2,7 @@
 title: "TorchTitan 软件设计"
 description: "面向训练框架开发者与硬件后端适配同学（如 torchtitan-ascend）的架构拆解：从配置树驱动的 Transform 与 Override 扩展机制，到声明式并行协议、存储分片与训练引擎解耦，先把框架的设计哲学对齐再动手写 PR。"
 parts:
+  - "总览"
   - "配置与扩展"
   - "模块与并行"
   - "引擎与周边"

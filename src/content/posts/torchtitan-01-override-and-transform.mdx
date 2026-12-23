@@ -1,7 +1,7 @@
 ---
 title: "Override 与 Transform：不改核心代码怎么改模型和算子"
 pubDate: 2026-12-23 09:30:00
-description: "写给 torchtitan-ascend 开发者的 TorchTitan 软件设计第一篇。先串起一次训练从 train.py 到 train_step() 的完整 6 阶段流程，再沿着这条主线拆解 ModelConfigTransform 与 @override 各自在何时切入、如何生效，以及 ContextParallelTransform 的源码与 CP 用法。"
+description: "TorchTitan 软件设计第一篇。承接第 0 篇的 6 阶段训练全流程，把镜头拉近到纯 Python 的阶段 ① 与阶段 ②，拆解 ModelConfigTransform 与 @override 各自怎么工作、如何一路流到阶段 ④⑤⑥ 生效，并通过 ContextParallelTransform 完整走一遍 CP 的源码与 recipe 用法。"
 categories:
   - "📝学习"
 tags:
@@ -16,57 +16,39 @@ draft: false
 ---
 
 import TorchTitanArchDiagram from '../../components/torchtitan/TorchTitanArchDiagram.astro';
-import TrainingLifecycle from '../../components/torchtitan/TrainingLifecycle.astro';
 import ConfigTreeBridge from '../../components/torchtitan/ConfigTreeBridge.astro';
 import TransformDag from '../../components/torchtitan/TransformDag.astro';
 import CpTransformTree from '../../components/torchtitan/CpTransformTree.astro';
 import OverrideMechanism from '../../components/torchtitan/OverrideMechanism.astro';
 
-做 `torchtitan-ascend` 这类硬件后端适配时，最容易返工的 PR 往往不是算子算错了，而是**改动落错了层**：在上游模型里塞 `if is_npu:`，或者在模型建完后遍历 `nn.Module` 做 monkey-patch。这两种写法一进主干，既难跟上游同步，又会绕开声明式分片和启动前校验。
+在[第 0 篇总览](/2026/12/23/torchtitan-00-overview/)里，我们把一次 TorchTitan 训练拆成了 6 个阶段：阶段 ①② 全在纯 Python 配置树上跑，阶段 ③ 建进程组与数据管线，阶段 ④ 在 `meta` 上建模型并并行化，阶段 ⑤ 建优化器与 Checkpointer，阶段 ⑥ 进入 `train_step()`。
 
-本文基于 `pytorch/torchtitan` 主分支（commit `fc475e1`）源码，**先串起一次完整的训练流程**，再沿着这条主线讲清楚 **`ModelConfigTransform`** 与 **`@override`** 各自插在哪个环节、怎么一路流到前反向里生效。
+这一篇把镜头拉近到最前面的**阶段 ① 和阶段 ②**，基于 `pytorch/torchtitan`（commit `fc475e1`）源码，拆解 TorchTitan 替代「硬改模型」和「构建后 monkey-patch」的两套扩展机制：**`ModelConfigTransform`** 与 **`@override`**，看清它们怎么改树、怎么一路流到阶段 ④⑤⑥ 真正生效。
 
 <TorchTitanArchDiagram
   highlight={['transform', 'override']}
-  caption="TorchTitan 软件分层总图。所有结构修改、分布式注意力切换与硬件算子替换，都在 build() 之前的纯 Python 配置树上完成。"
+  caption="TorchTitan 软件分层总图。本篇聚焦阶段 ①（Transform）与阶段 ②（Override）两道配置树扩展口。"
 />
 
-## 先看全景：一次完整的 TorchTitan 训练怎么跑起来
+## 为什么改几个配置对象就能在后续阶段一路生效
 
-只有先把完整启动与执行链路摸清，才能明白为什么改几个纯 Python dataclass 就能换掉分布式注意力和 NPU 融合核。从 `torchtitan/train.py` 敲下命令到跑出第一个 step，整条链路分 6 个阶段：
+关键地基在 `torchtitan/config/configurable.py` 的 **Config-driven build（配置树驱动构建）**。
 
-<TrainingLifecycle />
+<ConfigTreeBridge />
 
-把 6 个阶段的源码入口与状态压成一张速查表：
+整条生效链靠三个设计严丝合缝地扣在一起：
 
-| 阶段 | 源码入口 | 关键动作 | 此时状态 |
-|---|---|---|---|
-| **① 加载配方 + Transform** | `ConfigLoader.load()` → `module.config_fn()` | 调 `build_model_config(..., parallelism=...)` 建模型树 → **`apply_transforms()` 改写 `model`** → 解析 `--override` 字符串到 `override.imports` | 纯 Python，零显存，未初始化进程组 |
-| **② 启动 Trainer + Override** | `config.build()` → `Trainer.__init__`（`trainer.py`） | 深拷贝 `config.model` → **`apply_overrides()` 扫描整棵 `Trainer.Config` 完成替换** → 重跑 `__post_init__()` | 仍是纯 Python，配置树彻底定型 |
-| **③ 分布式与数据管线** | `TrainingEngine.__init__`（`training_engine.py`） | 绑设备与 NUMA → `init_distributed()` → 建多维 `DeviceMesh`（`ParallelismContext`）→ 构建 `tokenizer`、`dataloader`、`metrics` | 进程组就绪，所有组件按最终配置构建 |
-| **④ 模型落地与并行化** | `engine._initialize_model()` | `meta` 设备上 `model_config.build()` → `model.parallelize()` 读 `ShardingConfig` / 套 remat / FSDP → `to_empty()` 分配显存 → `init_weights()` | **Transform 与 Override 换入的模块在此实例化并切分** |
-| **⑤ 优化器与持久化** | `_initialize_optim()` / `_initialize_checkpointer()` | 构建优化器、LR、EMA 与 DCP `CheckpointManager`（挂 `state_dict_adapter`），准备前反向与可选 Accelerator Graph | 训练全部状态就绪 |
-| **⑥ 训练主循环** | `trainer.train()` → `train_step()` | `load_checkpoint()` → 循环取微批 → `engine.forward_backward()` → `engine.optim_step()` → 日志 / 保存 / 验证 | **CP 通信与自定义融合算子在此上卡执行** |
+- **组件自带 `_owner` 映射**：每个组件继承 `Configurable`（`nn.Module` 继承 `Module`），内部定义 `@dataclass(kw_only=True, slots=True)` 的 `Config`。`__init_subclass__` 自动写入 `Config._owner = cls`，阶段 ③④⑤ 调 `config.build()` 时直接实例化新类。
+- **配置树支持 `traverse()` 原地改写**：`config.traverse(TargetConfig)` 产出 `(fqn, cfg, parent, attr)`，直接把树上节点换成新的 `Config`。
+- **并行声明挂在配置节点上**：`build_model_config(..., parallelism=...)` 在阶段 ① 就把 `ShardingConfig` 填进了每个 `Module.Config`；阶段 ④ 的 `Module._parallelize()` 统一读取最终树上的 `ShardingConfig` 切分参数。
+
+因此，**阶段 ① 的 Transform 改完 `model` 树、阶段 ② 的 Override 改完 `Trainer.Config` 树后，阶段 ③④⑤ 的每一次 `build()` 和 `_parallelize()` 都会自动按新配置落地**，不需要在任何下游代码里补丁式地加分支。
 
 :::details[排查小贴士：为什么 `--print-config` 看不到 Override 后的结果？]
 `ConfigLoader.load()`（`torchtitan/config/loader.py`）只开放 7 个 CLI 参数（`--module`、`--config`、`--override`、`--comm-backend`、`--output-dir`、`--resume-step`、`--print-config`）。
 
 在阶段 ①，`--override` 只被解析并追加到 `config.override.imports`，**还没 import 模块，也没做替换**；带 `--print-config` 时在阶段 ① 末尾就会直接 `SystemExit(0)`。想看 Override 生效后的最终配置，需要设 `config.debug.print_config = True`，由阶段 ② 之后的 `config.maybe_log()` 输出。
 :::
-
-### 为什么改几个配置对象就能一路生效？
-
-关键地基在 `torchtitan/config/configurable.py` 的 **Config-driven build（配置树驱动构建）**：
-
-<ConfigTreeBridge />
-
-整条生效链靠三个设计严丝合缝地扣在一起：
-
-- **组件自带 `_owner` 映射**：每个组件继承 `Configurable`（`nn.Module` 继承 `Module`），内部定义 `@dataclass(kw_only=True, slots=True)` 的 `Config`。`__init_subclass__` 自动写入 `Config._owner = cls`，阶段 ④ 调 `config.build()` 就直接构造新类。
-- **配置树支持 `traverse()` 原地改写**：`config.traverse(TargetConfig)` 产出 `(fqn, cfg, parent, attr)`，直接把树上节点换成新的 `Config`。
-- **并行声明挂在配置节点上**：`build_model_config(..., parallelism=...)` 在阶段 ① 就把 `ShardingConfig` 填进了每个 `Module.Config`；阶段 ④ 的 `Module._parallelize()` 统一读取最终树上的 `ShardingConfig` 切分参数，不再写模型专属的 `parallelize_llama3()`。
-
-所以，**Transform 在阶段 ① 改完 `model` 树、Override 在阶段 ② 改完 `Trainer.Config` 树后，阶段 ③④⑤ 的每一次 `build()` 和 `_parallelize()` 都会自动按新配置落地**，不需要在任何下游代码里补丁式地判断分支。
 
 ## 职责边界：Transform 和 Override 怎么分工
 
