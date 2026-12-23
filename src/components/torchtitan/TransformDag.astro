@@ -1,0 +1,158 @@
+---
+/**
+ * torchtitan/config/transform/relations.py 中内置的顺序约束与互斥冲突图。
+ * 实线箭头表示 _BUILTIN_PRECEDES（5 条有向边），虚线红边配 × 表示 _BUILTIN_CONFLICTS（5 对冲突，含 LoRA 自身互斥），
+ * 左下角示意外部仓库通过 contribute_relations() 单向注入规则而不破坏依赖方向。
+ */
+---
+
+<figure class="tt-dag">
+  <svg viewBox="0 0 920 396" role="img" aria-label="TransformRelations 内置顺序与冲突关系图" style="min-width:680px">
+    <defs>
+      <marker id="tt-dag-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" />
+      </marker>
+    </defs>
+
+    <!-- 左侧第一列：必须在前面跑的 Transform -->
+    <g class="nd nd-tx">
+      <rect x="34" y="34" width="218" height="48" rx="8" />
+      <text class="t" x="143" y="55" text-anchor="middle">ContextParallelTransform</text>
+      <text class="s" x="143" y="72" text-anchor="middle">替换 decoder 层的 InnerAttention</text>
+    </g>
+
+    <g class="nd nd-tx">
+      <rect x="34" y="108" width="218" height="48" rx="8" />
+      <text class="t" x="143" y="129" text-anchor="middle">DistMoeTransform</text>
+      <text class="s" x="143" y="146" text-anchor="middle">替换 RoutedExperts 为 Dist-MoE</text>
+    </g>
+
+    <g class="nd nd-tx">
+      <rect x="34" y="182" width="218" height="54" rx="8" />
+      <text class="t" x="143" y="203" text-anchor="middle">QuantizationTransform</text>
+      <text class="s" x="143" y="221" text-anchor="middle">MXFP8 / NVFP4（Linear 与 Grouped）</text>
+    </g>
+
+    <!-- 中间列：LMHeadFP32 与 TokenDispatcher / AsyncTP -->
+    <g class="nd nd-mid">
+      <rect x="348" y="185" width="224" height="48" rx="8" />
+      <text class="t" x="460" y="206" text-anchor="middle">LMHeadFP32OutputTransform</text>
+      <text class="s" x="460" y="223" text-anchor="middle">lm_head 转为 HiMidLoLinear</text>
+    </g>
+
+    <g class="nd nd-side">
+      <rect x="348" y="294" width="224" height="54" rx="8" />
+      <text class="t" x="460" y="315" text-anchor="middle">AsyncTensorParallelTransform</text>
+      <text class="s" x="460" y="333" text-anchor="middle">同步 TP Linear → 异步融合 Linear</text>
+    </g>
+
+    <g class="nd nd-side">
+      <rect x="34" y="294" width="218" height="54" rx="8" />
+      <text class="t" x="143" y="315" text-anchor="middle">TokenDispatcherTransform</text>
+      <text class="s" x="143" y="333" text-anchor="middle">替换 MoE token dispatcher</text>
+    </g>
+
+    <!-- 右侧列：LoRATransform（几乎所有前置改写的终点） -->
+    <g class="nd nd-lora">
+      <rect x="668" y="106" width="206" height="62" rx="8" />
+      <text class="t" x="771" y="131" text-anchor="middle">LoRATransform</text>
+      <text class="s" x="771" y="151" text-anchor="middle">适配目标层 · 冻结其余全部节点</text>
+    </g>
+
+    <!-- 右下：外部扩展 contribute_relations -->
+    <g class="nd nd-ext">
+      <rect x="668" y="294" width="206" height="54" rx="8" />
+      <text class="t" x="771" y="315" text-anchor="middle">外部自定义 Transform</text>
+      <text class="s" x="771" y="333" text-anchor="middle">重写 contribute_relations() 注入</text>
+    </g>
+
+    <!-- 5 条内置先后边 (_BUILTIN_PRECEDES) -->
+    <!-- 1. CP -> LoRA -->
+    <path class="e-prec" d="M252 58 H 604 V 120 H 666" marker-end="url(#tt-dag-arrow)" />
+    <!-- 2. DistMoE -> LoRA -->
+    <path class="e-prec" d="M252 132 H 666" marker-end="url(#tt-dag-arrow)" />
+    <!-- 3. Quant -> LMHead -->
+    <path class="e-prec" d="M252 209 H 346" marker-end="url(#tt-dag-arrow)" />
+    <!-- 4. LMHead -> LoRA -->
+    <path class="e-prec" d="M572 209 H 618 V 154 H 666" marker-end="url(#tt-dag-arrow)" />
+    <!-- 5. Quant -> LoRA（绕过 LMHead 上沿） -->
+    <path class="e-prec" d="M252 195 H 316 V 162 H 592 V 142 H 666" marker-end="url(#tt-dag-arrow)" />
+
+    <text class="e-lbl" x="454" y="51" text-anchor="middle">必须先于 LoRA：LoRA 会生成动态冻结子类，会破坏 convert_config_type 继承链</text>
+    <text class="e-lbl" x="300" y="203" text-anchor="middle">先量化再检</text>
+
+    <!-- 5 对互斥冲突 (_BUILTIN_CONFLICTS) -->
+    <!-- 1. DistMoE ⊥ TokenDispatcher -->
+    <path class="e-conf" d="M34 132 H 18 V 321 H 34" />
+    <circle class="x-bg" cx="18" cy="226" r="9" />
+    <text class="x-txt" x="18" y="230" text-anchor="middle">×</text>
+
+    <!-- 2 & 3. AsyncTP ⊥ MXFP8Linear / NVFP4Linear -->
+    <path class="e-conf" d="M252 224 H 302 V 321 H 348" />
+    <circle class="x-bg" cx="302" cy="272" r="9" />
+    <text class="x-txt" x="302" y="276" text-anchor="middle">×</text>
+    <text class="e-conf-lbl" x="314" y="268">MXFP8 / NVFP4 Linear</text>
+    <text class="e-conf-lbl" x="314" y="282">（不含 Grouped 专家量化）</text>
+
+    <!-- 4. AsyncTP ⊥ LoRA -->
+    <path class="e-conf" d="M572 321 H 632 V 162 H 668" />
+    <circle class="x-bg" cx="632" cy="248" r="9" />
+    <text class="x-txt" x="632" y="252" text-anchor="middle">×</text>
+
+    <!-- 5. LoRA ⊥ LoRA（自身不可重复套用） -->
+    <path class="e-conf" d="M771 106 V 76 H 896 V 137 H 874" />
+    <circle class="x-bg" cx="896" cy="96" r="9" />
+    <text class="x-txt" x="896" y="100" text-anchor="middle">×</text>
+    <text class="e-conf-lbl" x="832" y="69" text-anchor="middle">禁止重复施加 LoRA</text>
+
+    <!-- 外部扩展虚线指示：单向向内置图注入前后/冲突边 -->
+    <path class="e-ext" d="M771 294 V 171" marker-end="url(#tt-dag-arrow)" />
+    <text class="e-lbl" x="780" y="236">单向注册顺序/冲突</text>
+
+    <!-- 图例 -->
+    <line class="e-prec" x1="34" y1="376" x2="72" y2="376" marker-end="url(#tt-dag-arrow)" />
+    <text class="lg-txt" x="82" y="380">先后顺序（add_precedence，自动拓扑排序）</text>
+
+    <line class="e-conf" x1="366" y1="376" x2="404" y2="376" />
+    <circle class="x-bg" cx="385" cy="376" r="7" />
+    <text class="x-txt" x="385" y="379.5" text-anchor="middle" style="font-size:10px">×</text>
+    <text class="lg-txt" x="414" y="380">互斥冲突（add_conflict，执行前直接拒绝）</text>
+  </svg>
+  <figcaption>
+    <code>torchtitan/config/transform/relations.py</code> 中的全部内置顺序与冲突规则。应用前先检查冲突再稳定拓扑排序；外部仓的 Transform 只需重写 <code>contribute_relations()</code> 即可接入同一张图，无需被核心包反向 import。
+  </figcaption>
+</figure>
+
+<style>
+  .tt-dag {
+    margin: 2rem 0;
+    padding: 0.9rem 0.8rem 0.7rem;
+    border: 1px solid var(--border);
+    border-radius: var(--r);
+    background: var(--surface);
+    overflow-x: auto;
+  }
+  .tt-dag svg { display: block; width: 100%; height: auto; font-family: var(--font-sans); }
+  .tt-dag marker path { fill: var(--cat-emerald); }
+
+  .nd rect { stroke-width: 1.5; }
+  .nd .t { fill: var(--text); font-size: 12.5px; font-weight: 600; }
+  .nd .s { fill: var(--text-2); font-size: 10px; }
+
+  .nd-tx rect { fill: color-mix(in srgb, var(--cat-emerald) 14%, var(--bg-2)); stroke: var(--cat-emerald); }
+  .nd-mid rect { fill: color-mix(in srgb, var(--cat-cyan) 14%, var(--bg-2)); stroke: var(--cat-cyan); }
+  .nd-lora rect { fill: color-mix(in srgb, var(--cat-indigo) 18%, var(--bg-2)); stroke: var(--cat-indigo); stroke-width: 2; }
+  .nd-side rect { fill: color-mix(in srgb, var(--cat-amber) 14%, var(--bg-2)); stroke: var(--cat-amber); }
+  .nd-ext rect { fill: var(--bg-2); stroke: var(--muted); stroke-dasharray: 5 3; }
+
+  .e-prec { fill: none; stroke: var(--cat-emerald); stroke-width: 1.6; }
+  .e-conf { fill: none; stroke: var(--cat-rose); stroke-width: 1.5; stroke-dasharray: 5 4; }
+  .e-ext { fill: none; stroke: var(--muted); stroke-width: 1.3; stroke-dasharray: 4 3; }
+  .x-bg { fill: var(--bg-2); stroke: var(--cat-rose); stroke-width: 1.4; }
+  .x-txt { fill: var(--cat-rose); font-size: 12px; font-weight: 700; }
+
+  .e-lbl { fill: var(--muted); font-size: 10px; }
+  .e-conf-lbl { fill: var(--cat-rose); font-size: 9.8px; }
+  .lg-txt { fill: var(--text-2); font-size: 11px; }
+  figcaption { margin-top: 0.7rem; font-size: 0.88rem; color: var(--text-2); line-height: 1.6; text-align: center; }
+</style>

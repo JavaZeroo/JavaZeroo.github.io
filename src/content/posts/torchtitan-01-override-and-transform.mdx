@@ -1,0 +1,460 @@
+---
+title: "Override 与 Transform：不改核心代码怎么改模型和算子"
+pubDate: 2026-12-23 09:30:00
+description: "写给 torchtitan-ascend 开发者的 TorchTitan 软件设计第一篇。拆解 Config-driven build 之上两套核心扩展机制：ModelConfigTransform 与 @override 各自解决什么问题、何时生效、如何做依赖排序与冲突检测，并通过 ContextParallelTransform 完整走一遍 CP 的源码与 recipe 用法。"
+categories:
+  - "📝学习"
+tags:
+  - "TorchTitan"
+  - "训练系统"
+  - "软件设计"
+  - "Ascend"
+series: torchtitan
+part: "配置与扩展"
+order: 1
+draft: false
+---
+
+import TorchTitanArchDiagram from '../../components/torchtitan/TorchTitanArchDiagram.astro';
+import ConfigPipeline from '../../components/torchtitan/ConfigPipeline.astro';
+import TransformDag from '../../components/torchtitan/TransformDag.astro';
+import CpTransformTree from '../../components/torchtitan/CpTransformTree.astro';
+
+做硬件后端适配（比如维护 `torchtitan-ascend`）时，最容易写崩的 PR 往往不是算子精度算错了，而是**改动落错了层**。习惯了传统训练框架的同学，经常会顺手写出两类补丁：一类是在上游模型代码里塞 `if torch.npu.is_available():`，另一类是在模型 `build()` 完之后遍历 `nn.Module` 做 monkey-patch。这两种写法一进主干，后面跟上游同步会越来越痛，还会直接破坏 TorchTitan 的声明式分片、配置校验和编译边界。
+
+这篇文章基于 `pytorch/torchtitan` 主分支（commit `fc475e1`）源码，拆解 TorchTitan 用来替代「硬改核心代码」和「构建后 monkey-patch」的两套一等机制：**`ModelConfigTransform`** 与 **`@override`**。对应一手源码位于 `torchtitan/config/configurable.py`、`torchtitan/config/override.py`、`torchtitan/config/OVERRIDE.md` 以及 `torchtitan/config/transform/` 目录。
+
+<TorchTitanArchDiagram
+  highlight={['transform', 'override']}
+  caption="TorchTitan 软件分层总图。本篇聚焦第一阶段的后半段：所有结构修改、分布式注意力切换与硬件算子替换，都在 build() 之前的纯 Python 配置树上完成。"
+/>
+
+## 先记住一个前提：结构修改全部发生在 `build()` 之前的配置树上
+
+在看 Transform 和 Override 之前，必须先理解它们站立的地基：**Config-driven build（配置树驱动构建）**。如果没对齐这一点，后面看到「改 dataclass 就能换分布式注意力、换融合算子」会觉得很反直觉。
+
+在 `torchtitan/config/configurable.py` 里，框架里几乎所有组件都继承自 `Configurable`（`nn.Module` 组件继承 `Module(nn.Module, Configurable)`），并在类里面定义一个嵌套的 `Config(Configurable.Config)`。`Configurable.__init_subclass__` 在类定义时强制做两件事：
+
+1. **强约束 dataclass 写法**：每个 `Config` 必须加 `@dataclass(kw_only=True, slots=True)`，所有初始化字段必须是 keyword-only，防止位置参数错位或随意挂野属性。
+2. **自动绑定 `_owner` 与 `build()`**：自动写入 `config_cls._owner = cls`。因此任何配置对象都不需要手写工厂方法，直接调 `config.build()` 就会构造 `self._owner(config=replace(self))`。
+
+更重要的是，基类 `Configurable.Config` 自带一个树遍历方法 `traverse(config_cls, *, recurse=False)`。它会递归扫描所有 dataclass 字段和 `list` 元素，产出四元组 `(fqn, cfg, parent, field_name)`。其中 `fqn`（fully qualified name，完全限定名，例如 `layers.0.feed_forward.w1`）直接对齐 `build()` 之后 `nn.Module` 的模块路径，而 `parent` 和 `field_name` 允许调用方在原地把节点换成另一个 `Config`。
+
+与此同时，TorchTitan 的并行切分也已经搬进了配置树：`build_model_config(..., parallelism=parallelism)` 在生成模型配置时，就已经把每个模块的 `ShardingConfig` 写进对应 `Module.Config` 里；等到真正实例化之后，`Module._parallelize()`（`torchtitan/models/base/module.py`）统一按每棵子节点的 `_sharding_config` 切分参数、绑定 `spmd_types` 边界检查，不再维护一堆模型专属的过程式 `parallelize_llama3()` 脚本。
+
+这套设计带来一个直接推论：**在 `config.build()` 被调用之前，整次训练的模型结构、分片布局、优化器、dataloader、loss 全部都是一棵纯 Python dataclass 树**。在这棵树上替换节点，既不分配任何显存张量，也不需要等进程组初始化，改完之后还能立刻跑一遍 `__post_init__()` 把不合法的组合拦在启动前。Transform 和 Override 共享的底层动作正是 `traverse()` + 替换配置节点，只是它们管的事情完全不同。
+
+## Transform 和 Override 不是新旧替代，而是两套职责分离的机制
+
+很多同学第一次读代码，会误以为 `@override` 是新出的升级版 Transform，以后所有改动都写成 Override 就行。`torchtitan/config/OVERRIDE.md` 专门否定过这种理解：**这两套机制解决的不是同一个问题，生效时机、可见范围和框架承诺都不一样。**
+
+<ConfigPipeline />
+
+把一次训练从命令敲下到模型构建的完整调用链串起来（源码横跨 `torchtitan/train.py`、`torchtitan/config/loader.py`、`torchtitan/trainer.py`），两者的先后关系一目了然：
+
+1. **Recipe 构建阶段**：`ConfigLoader._load_config` 调用你指定的 Python 配置函数。函数内部先声明 `ParallelismConfig`，再调 `build_model_config(..., parallelism=parallelism)` 建基础模型树，接着调用 **`apply_transforms(config, [...])`**（或在构造 `Trainer.Config` 前调 `transform_model_config_(model, [...])`）。`apply_transforms` 跑完会触发第一次 `__post_init__()` 校验。
+2. **CLI 参数注入阶段**：`ConfigLoader.load()` 解析命令行。TorchTitan 刻意只保留 7 个 CLI 参数（`--module`、`--config`、`--override`、`--comm-backend`、`--output-dir`、`--resume-step`、`--print-config`），不提供通用 `--section.option` 覆盖，保证实验配置收敛在 Python recipe 里。`--override` 在这一步只经 `parse_cli_imports` 解析并追加到 `config.override.imports` 列表，**此时不 import 外部模块，也不执行替换**。随后跑第二次 `__post_init__()`。
+3. **Trainer 初始化阶段**：`train.py` 执行 `config.build()` 进入 `Trainer.__init__`（`torchtitan/trainer.py`）。它先对 `config.model` 做一次 `copy.deepcopy`，如果 `config.override.imports` 非空，就在任何组件 `build()` 之前调用 **`apply_overrides(config.override, config)`**。替换完成后触发第三次 `__post_init__()`。
+4. **构建与并行阶段**：进入 `TrainingEngine`，此时配置树已经定型，按最终节点调用 `build()` 与 `Module._parallelize()`。
+
+:::note{type="info"}
+一个经常让人疑惑的排查细节：命令行带 `--print-config` 时，`ConfigLoader.load()` 在第 2 步末尾打印完配置就会直接 `SystemExit(0)`，此时还没走到 `Trainer.__init__`，所以看到的是 override 生效前的 recipe 配置。想看 override 生效后的完整配置，需要把 `config.debug.print_config` 设为 `True`，由 `Trainer.__init__` 在 `apply_overrides` 之后调用 `config.maybe_log()` 输出。
+:::
+
+把两套机制的 6 项核心差异放进一张表对照，后面选型时直接查表就行：
+
+| 对比维度 | `ModelConfigTransform` | `@override` |
+|---|---|---|
+| 核心定位 | 核心、跨模型通用、**框架担保核心不变量成立**的改写（CP、Async TP、量化、LoRA、Dist-MoE、Batch-Invariant） | **解除阻塞、免改核心仓**的替代实现（硬件专属算子、跨节点大融合、团队实验、外部包如 `torchtitan-ascend`） |
+| 生效时机 | Recipe 构建阶段（`apply_transforms`） | `Trainer.__init__` 或 RL `Controller.Config.resolve_overrides`（**总在 Transform 之后**） |
+| 可见范围 | 只看 `model: Module.Config`，FQN 不带 `model.` 前缀（如 `layers.0.attention`） | 遍历整棵 `Trainer.Config`（或 RL `Controller.Config`），**任何 `Configurable` 都能换**，FQN 从根起（如 `model.layers.0.feed_forward`、`optimizer`） |
+| 激活方式 | Python recipe 里显式传入 transform 列表 | 显式 opt-in：`override.imports` 或 CLI `--override module.func`（按函数粒度精确激活） |
+| 顺序与冲突 | **按类型的 DAG 拓扑排序 + 类型对互斥表**（`TransformRelations`），支持链式叠加 | **先收集全部 claims 再统一替换（顺序无关）**，按**节点粒度**检查冲突，不重遍历替换产物 |
+| 性质承诺 | 框架保证不变量（如 CP 负载均衡、LoRA 冻结语义、Batch-Invariant 数值一致） | 框架**不做任何核心性质承诺**，由 override 作者自行保证兼容性 |
+
+## Transform 机制怎么工作：依赖图、冲突检查与类型继承
+
+搞清楚两者的边界后，先钻进 `torchtitan/config/transform/` 看 Transform 的内部机制。当一个训练任务同时开启 Context Parallelism、FP8 量化、FP32 `lm_head` 和 LoRA 时，谁该先跑、谁和谁不能同时开、前一个改完的节点怎么不被后一个覆盖掉？Transform 靠三块设计解决这些问题。
+
+### `apply_transforms` 与 `transform_model_config_` 两个入口
+
+源码在 `torchtitan/config/transform/apply.py`。框架提供了两个入口函数：
+
+- **`apply_transforms(config, transforms)`**：面向完整配置（任何拥有 `.model` 字段和 `__post_init__()` 的 config，例如 `Trainer.Config` 或 RL generator config）。它先 `copy.deepcopy(config)`，再对副本的 `.model` 调用 `transform_model_config_`，最后重跑 `working.__post_init__()` 并返回副本。这样做的好处是原子性：只要中间任何一步校验失败抛错，原来的 `config` 丝毫不受污染。
+- **`transform_model_config_(model, transforms)`**：直接原地改写 `Module.Config`，不拷贝也不跑 trainer 级校验。什么时候需要它？当 `Trainer.Config` 还没构造出来，但它的 `__post_init__()` 一构造就会立刻检查模型（例如 `torchtitan_recipes/models/kimi_k3.py` 里，必须先对 `model` 跑完 `DistMoeTransform`、`MXFP8LinearTransform` 和 `ContextParallelTransform`，再把改好的 `model` 传给 `Trainer.Config(...)`）。
+
+### `convert_config_type` 为什么强制子类继承
+
+在 `torchtitan/config/transform/base.py` 里，替换单个模块配置的标准辅助函数 `convert_config_type(existing, replacement)` 只有十来行，但有一条非常硬的检查：
+
+```python title="torchtitan/config/transform/base.py"
+def convert_config_type(
+    existing: Module.Config, replacement: type[Module]
+) -> Module.Config:
+    """Build ``replacement``'s config from ``existing``, keeping its fields.
+
+    Requiring inheritance preserves wrappers added by earlier transforms.
+    """
+    if not issubclass(replacement.Config, type(existing)):
+        raise ValueError(
+            f"{replacement.__qualname__}.Config must inherit "
+            f"{type(existing).__qualname__}."
+        )
+    return replacement.Config(
+        **{f.name: getattr(existing, f.name) for f in fields(existing)}
+    )
+```
+
+这条 `issubclass` 检查专门防止「静默丢字段和丢语义」。如果前序 transform 已经把某个模块换成了带额外状态的子类，后续 transform 如果直接塞进一个不继承它的全新类，就会把前序 transform 加上的包装悄悄扔掉。强制继承以后，所有字段原样带过去，包括 `sharding_config`；如果不能继承，就直接报错，把顺序或兼容性问题暴露在启动阶段。
+
+也正是因为这条规则，`AsyncTensorParallelTransform`（`async_tensor_parallel.py`）和 `QuantizationTransform`（`quantization.py`）都额外做了精确类型检查：前者只认原生的 `ColumnParallelLinear` / `RowParallelLinear`，后者通过 `_require_stock_config` 拒绝已经被 `LoRATransform` 冻结成动态子类的 `Linear.Config`，绝不默默把别人的自定义前向覆盖掉。
+
+### `TransformRelations` 如何自动排序与拦截冲突
+
+多个 transform 一起传入 `apply_transforms(config, [T1, T2, T3])` 时，用户不需要死记硬背「谁必须写在前面」。`torchtitan/config/transform/relations.py` 维护了一张全局的先后顺序表（`_BUILTIN_PRECEDES`）和互斥冲突表（`_BUILTIN_CONFLICTS`）：
+
+<TransformDag />
+
+`transform_model_config_` 的执行分为严格的三步（`apply.py`）：
+
+1. **`_resolve_relations(transforms)`**：用内置表初始化一个 `TransformRelations` 实例，然后对本次传入的每个 transform 类调用 `transform_type.contribute_relations(effective)`。
+2. **`_reject_conflicts(transforms, relations)`**：拿所有成对的 `(transform, other)` 与冲突表做 `isinstance` 比对（所以基类规则自动覆盖所有子类），命中任意一对直接抛 `ValueError`，此时模型配置树一行都还没改。
+3. **`_ordered(transforms, relations)`**：只对本次选中的 transform 诱导出的子图做稳定拓扑排序。互相没有先后关系的 transform 保留用户输入顺序；如果出现环，直接报 `Could not order unresolved transforms`。排序全部通过后，才按序依次执行 `model = transform.transform(model)`。
+
+图里 5 条内置先后边几乎全部指向 `LoRATransform`，原因非常一致：`LoRATransform` 会把目标投影层换成 LoRA adapter，并把**其余所有非目标配置节点替换成动态生成的 frozen 子类**。一旦 LoRA 先跑，后面无论是 `ContextParallelTransform` 调 `convert_config_type`，还是量化、`LMHeadFP32OutputTransform` 检查原生 `Linear.Config`，都会因为类型不再是原类而失败。同样，5 对冲突边也都有具体的底层原因：
+
+- `AsyncTensorParallelTransform` ⊥ `LoRATransform`：异步 TP 内核直接走融合的 autograd 函数，绕过了投影层的 `_linear` 方法，如果允许组合会静默跳过 LoRA 分支。
+- `AsyncTensorParallelTransform` ⊥ `MXFP8LinearTransform` / `NVFP4LinearTransform`：异步 TP 只认原生同步投影类，而量化类目前不支持异步融合实现；但 **Grouped 专家量化**（`MXFP8GroupedLinearTransform` / `NVFP4GroupedLinearTransform`）只改 MoE routed experts，异步 TP 不碰那里，所以两者不冲突。
+- `DistMoeTransform` ⊥ `TokenDispatcherTransform`：Dist-MoE 自己接管了 token dispatch 与 combine 的运行时实现，不会调用外部的 token dispatcher。
+- `LoRATransform` ⊥ `LoRATransform`：重复施加两次会让冻结集合与 adapter 嵌套依赖调用顺序，直接禁止。
+
+对外部仓库（比如 `torchtitan-ascend`）来说，这里还有一条必须遵守的**单向依赖铁律**（见 `torchtitan/config/transform/README.md`）：`torchtitan/config/transform` 可以 import 其他 `torchtitan` 模块，但核心模型或并行代码**绝不能反向 import `transform`**；同样，核心的 `relations.py` 也不能去 import 外部仓库的 transform。如果你在 `torchtitan-ascend` 里真的需要写一个新的 `ModelConfigTransform` 子类，只需重写类方法 `contribute_relations(cls, relations)`，单向调用 `relations.add_precedence(before=..., after=...)` 或 `relations.add_conflict(A, B)`，就能无侵入地接入同一套拓扑排序与冲突引擎。
+
+## 实战拆解：`ContextParallelTransform` 与 CP 的完整用法
+
+上面讲的都是通用骨架，现在拿最贴近业务、也最能体现 TorchTitan 设计哲学的 **`ContextParallelTransform`** 来走一遍完整源码和 recipe 用法。上下文并行（CP）本身的通信算法（Ring / All-Gather KV / Head-Tail 负载均衡 / Ulysses）已经在[并行总览](/2026/09/05/llm-parallel-overview/)里讲过，这里只看 TorchTitan 怎么用软件工程把它干净地接进模型。
+
+### 为什么 CP 不塞进 `build_model_config`，也不做成 `@override`
+
+打开 `torchtitan/config/transform/README.md`，作者把模型构建和 Transform 的边界划得非常干脆：
+
+- **`build_model_config(..., attn_backend=...)` 决定注意力算法与元数据格式**：比如选 `flex` 就生成消费 `BlockMask` 的 `FlexInnerAttention`，选 `varlen` 就生成消费累积长度偏移（`cu_seqlens`）的 `VarlenInnerAttention`，还有 `MLAAttention`、`InnerKDA` 等。
+- **`ContextParallelTransform` 负责把选好的单卡内层注意力特化为分布式 CP 实现**：它保持原注意力算法和元数据格式不变，把 `InnerAttention` 替换成对应的 `CPInnerAttention` 子类（如 `AllGatherKVFlexInnerAttention`、`UlyssesVarlenInnerAttention`、`UlyssesMLAAttention`、`ContextParallelInnerKDA`），由 `CPInnerAttention.prepare_cp_metadata()` 负责把全局元数据切成每个 CP rank 的局部元数据。
+
+之所以做成 Transform 而不是 Override，原因有两个：第一，CP 是跨模型通用、且需要跟 `LoRATransform` 保持先后顺序的核心特性；第二，CP 是否配置正确属于框架强校验的核心不变量——`torchtitan/config/validation.py` 里的 `validate_context_parallel()` 会在每次 `__post_init__()` 时强检查：`context_parallel_degree > 1` 却存在非 `CPInnerAttention.Config` 的层直接报错，`context_parallel_degree == 1` 却残留 `CPInnerAttention.Config` 也直接报错；如果选了 `Ulysses` 子类，还会进一步检查 `n_heads % (tp * cp) == 0` 以及 `n_kv_heads` 与 `tp * cp` 的整除关系。
+
+### 逐行看 `ContextParallelTransform` 做了哪四件事
+
+`torchtitan/config/transform/context_parallel.py` 全文只有 106 行，却藏着四个非常值得学习的工程细节：
+
+<CpTransformTree />
+
+对照源码里的 `ContextParallelTransform.transform()`：
+
+```python title="torchtitan/config/transform/context_parallel.py" showLineNumbers
+@dataclass(kw_only=True, slots=True)
+class ContextParallelTransform(ModelConfigTransform):
+    inner_attention_map: Mapping[type[InnerAttention], type[InnerAttention]]
+
+    def transform(self, model: Module.Config) -> Module.Config:
+        def convert(traversed, parent, field_name) -> None:
+            inner_attention = traversed._owner
+            if inner_attention not in self.inner_attention_map:
+                raise ValueError(
+                    "No CP inner attention configured for "
+                    f"{inner_attention.__qualname__}."
+                )
+            converted = convert_config_type(
+                traversed,
+                self.inner_attention_map[inner_attention],
+            )
+            if isinstance(
+                converted,
+                (AllGatherKVMLAFlexAttention.Config, UlyssesMLAAttention.Config),
+            ):
+                cp = (
+                    spmd.R
+                    if isinstance(converted, AllGatherKVMLAFlexAttention.Config)
+                    else spmd.S(0)
+                )
+                converted = replace(
+                    converted,
+                    wkv_b=replace(
+                        converted.wkv_b,
+                        sharding_config=mla_kv_projection_sharding_config(cp=cp),
+                    ),
+                )
+            setattr(parent, field_name, converted)
+
+        # 只遍历 decoder 层与 MTP 层，避免把多模态里副本存储的 vision_encoder 误转成 CP
+        layers = getattr(model, "layers", None)
+        if not isinstance(layers, list):
+            raise ValueError("ContextParallelTransform requires decoder layers.")
+        mtp_layers = getattr(model, "mtp_layers", None) or []
+        for layer in layers + mtp_layers:
+            for _, traversed, parent, field_name in layer.traverse(
+                InnerAttention.Config
+            ):
+                convert(traversed, parent, field_name)
+        return model
+```
+
+把这四处设计拆开看：
+
+1. **只遍历 `model.layers + mtp_layers`，刻意不遍历整棵 `model`**：多模态模型里还有 `vision_encoder`，里面的视觉注意力按设计是跨 CP 副本存储的，不能被替换成面向 token 切分的 decoder CP 后端。遍历范围收窄到 decoder 层和 MTP 层，一条规则避免误伤。
+2. **映射表必须穷举所有出现的 `InnerAttention` 类型**：通过 `traversed._owner` 查 `inner_attention_map`，只要遇到表里没列出的类型就立刻报错。这对混合注意力模型非常关键——比如既有全注意力又有滑窗注意力，或者既有线性注意力 `InnerKDA` 又有 `MLAAttention`，漏配一种不会悄悄掉回单卡算子。
+3. **借 `convert_config_type` 强约束继承关系**：所有 `CPInnerAttention` 变体的 `Config` 都同时继承 `CPInnerAttention.Config` 与对应的 `InnerAttention.Config`（例如 `AllGatherKVVarlenInnerAttention.Config` 继承 `AllGatherKVVarlen.Config` 和 `VarlenInnerAttention.Config`），保证原注意力的窗口大小、缩放系数、backend 选项和 `sharding_config` 全数保留。
+4. **局部修正 MLA 的 `wkv_b` 分片契约**：普通注意力的 QKV 投影发生在 CP 通信之前；但 MLA 的 `wkv_b` 投影位置随 CP 算法变化——在 `AllGatherKVMLAFlexAttention` 里它跑在 K/V all-gather 之后（输入在 CP 轴上已经聚合完整，所以 `cp=spmd.R`），在 `UlyssesMLAAttention` 里它跑在 Ulysses all-to-all 之前（输入仍按 token 切分，所以 `cp=spmd.S(0)`）。Transform 在这里只局部更新 `wkv_b.sharding_config`，绝不越界重算整棵模型的分片。
+
+### 真实 Recipe 里怎么配 CP（以及一个容易踩的分片坑）
+
+看两个上游真实的 recipe 示例。第一个来自 `torchtitan_recipes/models/muse_glimmer.py`，这是一个混合了全注意力与滑窗注意力的模型，展示了 AllGatherKV 和 Ulysses 两种 CP 策略怎么切换：
+
+```python title="torchtitan_recipes/models/muse_glimmer.py"
+# 1) AllGatherKV + HeadTail 负载均衡（cp = 8）
+config = muse_glimmer_30b(attn_backend="flex")
+config.parallelism.context_parallel_degree = 8
+config.parallelism.context_parallel_load_balancer = HeadTailCPLoadBalancer.Config()
+config = apply_transforms(
+    config,
+    [
+        ContextParallelTransform(
+            inner_attention_map={
+                FlexInnerAttention: AllGatherKVFlexInnerAttention,
+                SlidingWindowFlexInnerAttention: (
+                    AllGatherKVSlidingWindowFlexInnerAttention
+                ),
+            }
+        )
+    ],
+)
+
+# 2) Varlen Ulysses（cp = 2，Ulysses 不支持 token 重排，load_balancer 必须为 None）
+config = muse_glimmer_30b()
+config.parallelism.context_parallel_degree = 2
+config.parallelism.context_parallel_load_balancer = None
+config.model = build_model_config(  # [!code highlight]
+    "30B", attn_backend="varlen", parallelism=config.parallelism
+)
+config = apply_transforms(
+    config,
+    [
+        ContextParallelTransform(
+            inner_attention_map={
+                VarlenInnerAttention: UlyssesVarlenInnerAttention,
+                SlidingWindowVarlenInnerAttention: (
+                    UlyssesSlidingWindowVarlenInnerAttention
+                ),
+            }
+        )
+    ],
+)
+```
+
+第二个来自 `torchtitan_recipes/models/kimi_k3.py`，把 `DistMoeTransform`、`MXFP8LinearTransform` 和混合注意力（`InnerKDA` + `MLAAttention`）的 `ContextParallelTransform` 放进同一个列表，交给 `transform_model_config_` 自动校验冲突并按序执行：
+
+```python title="torchtitan_recipes/models/kimi_k3.py"
+transforms: list[ModelConfigTransform] = [
+    DistMoeTransform(expert_precision="mxfp8", ...),
+    MXFP8LinearTransform(fqns=["attention.", "shared_experts", ...]),
+]
+if cp > 1:
+    transforms.append(
+        ContextParallelTransform(
+            inner_attention_map={
+                InnerKDA: ContextParallelInnerKDA,
+                MLAAttention: UlyssesMLAAttention,
+            }
+        )
+    )
+model = transform_model_config_(model, transforms)
+```
+
+:::note{type="warning"}
+**容易踩的坑**：如果你从一个基础 recipe 派生新配置，并且改了会影响基础分片布局的并行参数（或者切换了 `attn_backend`），一定要像上面 `muse_glimmer.py` 高亮的那一行那样，用新的 `parallelism` 重新调用 `build_model_config(..., parallelism=config.parallelism)`。`transform/README.md` 明确写过：**Transform 永远假定传入的 `model` 已经按目标 `parallelism` 填好了 `sharding_config`，它只保留或局部调整所替换节点的分片，不会替你重算整棵模型的分片。**
+:::
+
+## Override 机制怎么工作：免改核心仓的外部扩展面
+
+看完了服务核心特性的 Transform，现在转向跟 `torchtitan-ascend` 日常开发最直接相关的 **`@override` 机制**（源码 `torchtitan/config/override.py`，设计文档 `torchtitan/config/OVERRIDE.md`）。
+
+先看它明确瞄准的三类场景，每一条几乎都是给硬件适配团队量身写的：
+
+1. **硬件专属内核**：面向特定硬件（CUDA / Triton / AscendC）的融合 RoPE、RMSNorm、Attention、SwiGLU。它们对性能很重要，但绑定硬件、维护成本高，不应强行塞进核心仓。
+2. **跨多个子节点的大块融合区域**：比如把 MoE 的 router、dispatch、grouped GEMM、combine 和量化整个融成一个大算子，最好的表达方式是在更高层级整块替换 `MoE.Config`。
+3. **团队低成本实验**：不改上游核心文件，快速试验一套替代实现，好就留、不好就删。
+
+同时，文档也写明了一条**明确的非目标**：**TorchTitan 不提供算子级（op-level）的 override 接口**。想把某个底层算子换成 NPU / Triton 自定义核，标准路径是走 PyTorch 原生自定义算子体系——用 `torch.library.custom_op`（或 `triton_op`）注册算子，补齐 `register_fake`（meta 推导，供 `torch.compile` 和 export 使用）和 `register_autograd`（反向传播），用 `torch.library.opcheck` 做一致性单测，再把它包进一个 `Module` 子类，最后用 `@override` 在 `Configurable` 层级完成替换。
+
+### 五条硬原则与 `apply_overrides` 的六步流水线
+
+`torchtitan/config/override.py` 只有 500 多行，但每一步都围绕「显式、可预测、顺序无关」三条原则设计。当 `Trainer.__init__` 发现 `config.override.imports` 非空并调用 `apply_overrides(config.override, config)` 时，执行严格按下面六步推进：
+
+1. **按 `module.function` 解析并导入模块（`_resolve_target`）**：`override.imports` 里的每一项必须精确到「模块路径 + 工厂函数名」（如 `torchtitan_recipes.overrides.fused_swiglu.fused_swiglu`），**没有整模块导入的形式**。按最后一个 `.` 切分后调 `importlib.import_module(module)`，触发文件里的 `@override` 装饰器将条目写进全局 `_REGISTRY[f"{fn.__module__}.{fn.__name__}"]`。
+2. **按来源精确激活（`_resolve_active`）**：直接拿 `module.function` 去 `_REGISTRY` 查。就算一个模块里定义了五个 `@override`，也**只有被点名的那一个会生效**，其他四个静默躺着。名字拼错、模块没注册对应 override、或者同一个 override 被列出两次，全部当场报错。**框架刻意拒绝「检测到 NPU 硬件就自动开启替换」的隐式魔法。**
+3. **在修改前一次性收集全部 claims（`_collect_claims`）**：在原始 `config_root` 树上遍历每个激活 override 的 `target_cls`（复用 `Configurable.Config.traverse()`），过滤 `exact` 和 `fqns`，把所有命中记成 `_Claim(ov, fqn, cfg, parent, attr, kwargs)`。
+4. **节点级冲突检查（`_check_node_conflicts`）**：冲突不是按「目标类」判定的，而是按**具体节点**判定的。两个 override 都针对 `RMSNorm.Config`，只要它们的 `fqns` 互不相交（比如一个命中偶数层、一个命中奇数层），完全可以和平共存。只有两种情况直接报错：
+   - **同一节点冲突**：两个不同的 override 认领了同一个 `(id(parent), attr)`。
+   - **祖先-后代冲突**：override A 认领了 `model.layers.0.feed_forward`，override B 认领了其子树 `model.layers.0.feed_forward.routed_experts.w13`（代码用 `b.fqn.startswith(a.fqn + ".")` 检查）。框架刻意不替你猜「先换父再换子」还是「静默丢弃子」，直接报错要求收窄 `fqns` 或去掉其一。
+5. **一次性替换，不重遍历产物**：遍历 `claims` 逐个调用 `new_cfg = c.ov.factory(c.cfg, **c.kwargs)` 并写回父节点（禁止原地替换根 `Trainer.Config` 本身）。因为全部 claims 都在修改前收集完毕，替换生成的新节点**永远不会被重新遍历**，所以多个 override 的生效结果与列表顺序完全无关。
+6. **折叠日志、零匹配告警与复检**：用 `fold_indexed_paths` 把同组替换折叠打印（例如 `matched=32 fqns=['model.layers.{0..31}.feed_forward']`）；如果 `override.imports` 非空却一个节点都没匹配到，立刻打 `WARNING`（防止 `target` 或 `fqns` 写错而静默失效）；最后重跑 `config_root.__post_init__()`。
+
+### 写好一个 Override 必须掌握的四个接口细节
+
+光看流程还不够，真正写 PR 时最容易踩坑的是下面四个具体用法。
+
+**第一，用 `derive()` 构造替换配置，不要手写逐字段拷贝。**
+
+`derive(source, target_cls, **deltas)`（`override.py`）会把 `source` 和 `target_cls` 共有的字段按名浅拷贝过来，再叠加上 `deltas`；只属于 `source` 的旧字段自动丢弃；如果 `deltas` 里写了 `target_cls` 不存在的字段直接抛 `ValueError`。为什么绝不要手写 `NewConfig(dim=cfg.dim, ...)`？因为上游一旦给 `RMSNorm.Config` 或 `ComplexRoPE.Config` 新增字段（最致命的就是 `sharding_config` 或新的 scaling 配置），手写拷贝不会报错，只会悄悄退回默认值；而当替换配置继承自目标配置类、并用 `derive()` 构造时，上游新增字段会自动继承并透传。
+
+**第二，默认匹配子类，只支持基类契约时务必加 `exact=True`。**
+
+`@override(target=RMSNorm.Config)` 默认 `exact=False`，会把 `RMSNorm.Config` 以及它所有子类全部认领下来。如果你替换的是一个只支持标准 RMSNorm 的融合内核，或者目标类是 `Linear.Config` 但前面 Transform 已经把部分层转成了 `MXFP8Linear.Config` / `HiMidLoLinear.Config`，不加 `exact=True` 就会把特化子类一锅端。官方样板 `fused_swiglu.py` 和 `higher_precision_rms_norm.py` 都显式写了 `exact=True`。
+
+**第三，用 per-entry kwargs 传调优参数，不要往核心 Config 加厂商字段。**
+
+如果不同模型或不同卡型需要给同一个 override 传不同的超参（比如 kernel 的 `block_size` 或 `use_kahan_summation`），只需在工厂函数里声明 keyword 参数，然后在 Python 配置里传 `(target, kwargs)` 二元组，或在命令行用 `target=<json>`：
+
+```bash
+python -m torchtitan.train \
+    --module torchtitan_recipes.models.llama3 --config llama3_8b \
+    --override 'torchtitan_recipes.overrides.higher_precision_rms_norm.higher_precision_rms_norm={"use_kahan_summation": false}'
+```
+
+`parse_cli_imports` 按第一个 `=` 切分并用 `json.loads` 解析，保留整数、布尔、null 与嵌套结构，同时保持核心仓对外部包零耦合。
+
+**第四，分清 `fqns` 的根路径，以及 RL 双模型树的影响。**
+
+`fqns` 用 Python 的 `fnmatch` 匹配，注意这里的 `*` 可以跨过 `.`。最容易搞混的一点是路径前缀：**Transform 遍历的是 `model`，FQN 不带 `model.`；而 Override 遍历的是整棵 `Trainer.Config`，FQN 带完整根路径**（如 `model.layers.0.feed_forward`、`optimizer`）。在 RL 场景的 `Controller.Config` 下，同一个模型组件会同时以 `trainer.model.layers.0.feed_forward` 和 `generator.model.layers.0.feed_forward` 出现，因此全局 override 会同时作用于 trainer 和 generator 两套模型；如果你只想改其中一侧（比如 trainer 和 generator 用不同的 MoE token dispatcher），应该在各自角色上用 `apply_transforms`，而不是用无前缀限制的全局 override。
+
+:::note{type="info"}
+读源码时顺便留个心眼：`torchtitan/config/override.py` 第 189 行的 docstring 里还残留了一句旧示例 `"layers.0.feed_forward"`，但实际遍历起点是 `Trainer.Config` 根对象（`torchtitan/trainer.py:157`），`OVERRIDE.md` 也明确写的是全路径（如 `"*.layers.*.attention.*"`）。写 `fqns` 时建议以 `"*.layers..."` 开头，同时兼容预训练和 RL。
+:::
+
+### 结合官方样板看三个真实落地要点：SPMD 边界、CP 组合与 Checkpoint
+
+上游 `torchtitan_recipes/overrides/` 里已经放了 8 个现成的参考实现。把 `higher_precision_rms_norm.py`、`fused_swiglu.py` 和 `fused_mla.py` 放在一起读，能直接看到外部硬件算子接入 TorchTitan 时最关键的三个对接面：
+
+**1. 自定义核怎么过 `spmd_types` 类型检查（`local_spmd=True` / `spmd.local_map`）。**
+
+自定义 NPU 或 Triton 算子（通过 `torch.library.custom_op` 注册）对 `spmd_types` 的自动类型传播来说是个黑盒。直接调用会在开启 SPMD 类型检查时报错。看 `torchtitan_recipes/overrides/higher_precision_rms_norm.py` 的工厂函数是怎么做的：
+
+```python title="torchtitan_recipes/overrides/higher_precision_rms_norm.py"
+@override(
+    target=RMSNorm.Config,
+    exact=True,
+    description="RMSNorm with FP64 / Kahan-FP32 sum-of-squares accumulation in Triton.",
+)
+def higher_precision_rms_norm(
+    cfg: RMSNorm.Config,
+    *,
+    use_kahan_summation: bool = True,
+    input_dtype: Literal["float16", "bfloat16", "float32"] | None = None,
+    out_dtype: Literal["float16", "bfloat16", "float32"] | None = None,
+) -> HigherPrecisionRMSNorm.Config:
+    sharding_config = cfg.sharding_config
+    if sharding_config is not None:
+        # 自定义算子对 SPMD 类型传播不透明，设为 local_spmd=True，
+        # 让 Module._parallelize() 按该模块声明的输入输出布局包成局部 SPMD 区域
+        sharding_config = replace(sharding_config, local_spmd=True)  # [!code highlight]
+    return derive(
+        cfg,
+        HigherPrecisionRMSNorm.Config,
+        use_kahan_summation=use_kahan_summation,
+        input_dtype=None if input_dtype is None else TORCH_DTYPE_MAP[input_dtype],
+        out_dtype=None if out_dtype is None else TORCH_DTYPE_MAP[out_dtype],
+        sharding_config=sharding_config,
+    )
+```
+
+对于没有 `sharding_config` 的纯激活函数模块（比如 `fused_swiglu.py` 替换 `SwiGLU`，不持有权重），则可以直接在前向里用 `spmd.local_map` 声明局部输入输出布局。而如果替换模块**持有参数**，千万不能丢掉 `sharding_config`——`Module._parallelize()`（`torchtitan/models/base/module.py:379`）在 TP/EP 开启时会专门检查：带参数却没有 `sharding_config` 的模块会直接抛 `RuntimeError`，防止权重被静默复制。
+
+**2. 替换 Attention 或 MLA 时，要尊重前面 `ContextParallelTransform` 留下的 `CPInnerAttention`。**
+
+Override 跑在 Transform 之后，所以当用户开了 `cp > 1` 时，`attention.inner_attention` 已经被换成了 `CPInnerAttention`。看 `torchtitan_recipes/overrides/fused_mla.py` 第 1084 行是怎么处理的：它替换了外层的 `DeepSeekMLAAttention`，但在前向里保留了 `self.inner_attention` 的调用，并且显式判断 `if isinstance(self.inner_attention, CPInnerAttention):`，先用 `cp_all_gather_tensors` 收集 `positions_T` 再交给 `inner_attention`，从而无缝兼容 CP。
+
+**3. 改了参数布局，Checkpoint 怎么对齐。**
+
+按 `OVERRIDE.md` 的约定，原生 DCP（Distributed Checkpoint）以及 RL 每步推送给推理引擎的权重，默认直接使用模块自己的物理参数布局（比如把 gate 和 up 合并成单个 `w13.weight` 的 `(2, hidden, dim)` 张量，这样 TP 切第 1 维时 gate 和 up 各自连续且不跨块量化边界）。不要在 override 模块里挂一堆 state_dict hook 在线拆张量做拷贝；需要转成 Hugging Face 权重名（如 `gate_proj.weight` / `up_proj.weight`）时，统一收敛在模型级的 `BaseStateDictAdapter` 里。
+
+## 给 `torchtitan-ascend` 同事的选型清单与 PR 红线
+
+回到这篇专栏最直接的目的：在 `torchtitan-ascend` 里提 PR 之前，拿到一个需求到底该往哪一层写？按下面这张决策表对号入座：
+
+| 你的需求 | 应该放哪一层 | 为什么 |
+|---|---|---|
+| NPU 融合 RMSNorm / RoPE / SwiGLU / 融合 Router / 融合 MLA | 外部包 `@override` + `torch.library.custom_op` + `derive()` + `exact=True` + `local_spmd=True` | 硬件专属算子、按需显式开启，零改动上游模型文件 |
+| 整块替换 NPU 融合 MoE（融合 dispatch-compute-combine） | 外部包 `@override(target=MoE.Config)` | 跨越多个子节点的大融合区域，在 `MoE.Config` 层整块接管最干净 |
+| 替换 Ascend 专用优化器、Loss 或 DataLoader | 外部包 `@override`（如目标 `OptimizersContainer.Config`） | Transform 只看 `model`，只有 Override 覆盖整棵 `Trainer.Config` |
+| 新增 NPU 版 CP Attention（如 NPU Ring / Ulysses）给 Ascend recipe 用 | 继承 `CPInnerAttention`（和对应 `InnerAttention`），**直接复用内置 `ContextParallelTransform(inner_attention_map=...)`** | 无需重写 Transform，自动拿到 `validate_context_parallel` 校验、跳过 `vision_encoder` 和先于 LoRA 的排序保证 |
+| 不改上游 recipe，临时把已开 CP 的某类注意力换成 NPU 实现 | `@override(target=<具体 CPInnerAttention.Config>, exact=True)` | Override 跑在 Transform 之后，看到的是已转换的 CP 节点，替换后仍会重跑 `validate_context_parallel` |
+| 需要改写模型级分布式/训练契约，且必须和量化 / LoRA 声明先后顺序或互斥，或在 RL 中区分 trainer 与 generator | 自定义 `ModelConfigTransform` 子类 + 重写 `contribute_relations()` | 只有 Transform 提供 `TransformRelations` 拓扑排序与按角色施加的能力 |
+
+最后列出四条 **PR Review 红线**，写代码前对照自检一遍，能省掉绝大部分返工：
+
+1. **红线一：在上游 `torchtitan/models/` 里写 `if is_npu:` 或 import `torch_npu`。** 只要动了上游模型核心文件，后续跟进上游提交就会持续冲突。硬件算子一律沉到 `torchtitan_ascend` 外部包，通过 `@override` 注入。
+2. **红线二：在 `import torchtitan_ascend` 时自动注册并静默接管算子。** TorchTitan 强调显式 opt-in；任何替换都必须体现在 recipe 的 `override.imports` 或启动命令的 `--override` 里，让别人看配置就能复现。
+3. **红线三：在 `model.build()` 之后遍历 `nn.Module` 做 monkey-patch 替换层。** 构建后替换会绕开 `Module._parallelize()` 的分片校验、`__post_init__()` 的配置校验和折叠日志。把替换前移到配置树阶段，用 `@override` 或 `Transform` 完成。
+4. **红线四：在 Override 工厂里手写逐字段 `NewConfig(dim=cfg.dim, ...)`，或者忘记检查 `exact=True` 与 `local_spmd=True`。** 手写拷贝会在上游新增字段时静默丢 `sharding_config`；漏掉 `exact=True` 会误伤量化/特化子类；自定义算子漏掉 `local_spmd=True` 会卡死在 SPMD 类型检查。
+
+下面给出两段最小接入骨架（包名和类名均为示意，实际按 `torchtitan_ascend` 仓库目录命名），分别对应最常见的「NPU 融合算子 Override」和「NPU CP Attention 接入 `ContextParallelTransform`」：
+
+```python title="示意：torchtitan_ascend/overrides/npu_rms_norm.py"
+from dataclasses import dataclass, replace
+import torch
+from torchtitan.config import derive, override
+from torchtitan.models.common.rmsnorm import RMSNorm
+
+# 1. 先按 PyTorch 自定义算子规范注册 NPU kernel（配 register_fake 与 register_autograd）
+# 2. 包装为继承自原模块的 Module 子类，保持权重参数名与原模块一致
+class NpuRMSNorm(RMSNorm):
+    @dataclass(kw_only=True, slots=True)
+    class Config(RMSNorm.Config):
+        pass
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.ops.torchtitan_ascend.npu_rms_norm(x, self.weight, self.eps)
+
+# 3. 用 @override(exact=True) + derive() + local_spmd=True 注册
+@override(
+    target=RMSNorm.Config,
+    exact=True,
+    description="Ascend NPU fused RMSNorm",
+)
+def npu_rms_norm(cfg: RMSNorm.Config) -> NpuRMSNorm.Config:
+    sharding_config = cfg.sharding_config
+    if sharding_config is not None:
+        sharding_config = replace(sharding_config, local_spmd=True)
+    return derive(cfg, NpuRMSNorm.Config, sharding_config=sharding_config)
+```
+
+```python title="示意：torchtitan_ascend 复用内置 ContextParallelTransform 接入 NPU CP Attention"
+from dataclasses import dataclass
+from torchtitan.config.transform import apply_transforms, ContextParallelTransform
+from torchtitan.models.common.attention import VarlenInnerAttention
+from torchtitan.models.common.attention.cp_attention import CPInnerAttention
+
+# 1. 同时继承 CPInnerAttention 与目标 InnerAttention，满足 convert_config_type 继承检查
+class NpuVarlenCPAttention(CPInnerAttention, VarlenInnerAttention):
+    @dataclass(kw_only=True, slots=True)
+    class Config(CPInnerAttention.Config, VarlenInnerAttention.Config):
+        pass
+
+    @staticmethod
+    def prepare_cp_metadata(attention_metadata, *, permutation):
+        ...
+
+# 2. 在 Ascend recipe 里直接喂给内置 ContextParallelTransform，无需新写 Transform
+config.parallelism.context_parallel_degree = 4
+config.model = build_model_config("8B", attn_backend="varlen", parallelism=config.parallelism)
+config = apply_transforms(
+    config,
+    [
+        ContextParallelTransform(
+            inner_attention_map={VarlenInnerAttention: NpuVarlenCPAttention}
+        )
+    ],
+)
+```
+
+把这两套机制吃透以后，一个很自然的问题会浮出来：配置树里反复提到的 `ShardingConfig` 到底怎么描述张量并行、序列并行、专家并行和 `spmd_types`？`Module._parallelize()` 又是怎么在不写模型专属并行代码的情况下把参数切好的？下一篇顺着这条线，专门拆解 `Module` 协议和声明式并行。

@@ -1,0 +1,83 @@
+---
+/**
+ * 一次 TorchTitan 训练启动中，Transform 与 Override 的执行时间线、作用域与三次校验点。
+ * 基于 FlowDiagram 绘制，直观区分：
+ * 1) Recipe 阶段：apply_transforms 只改 model 配置树，支持链式拓扑排序；
+ * 2) 启动参数注入：ConfigLoader.load 仅解析 --override 字符串并追加到 override.imports；
+ * 3) Trainer.__init__ 阶段：apply_overrides 遍历整棵 Trainer.Config，先收集再替换，顺序无关。
+ */
+import FlowDiagram from '../figures/FlowDiagram.astro';
+
+const groups = [
+  { x: 14, y: 14, w: 468, h: 164, label: '① Recipe 构建阶段（Python 函数内，仅改 model 树）' },
+  { x: 512, y: 14, w: 504, h: 164, label: '② 启动与初始化阶段（遍历整棵 Trainer.Config）' },
+];
+
+const nodes = [
+  {
+    id: 'build_cfg',
+    x: 32,
+    y: 52,
+    w: 186,
+    h: 72,
+    kind: 'in',
+    lines: ['build_model_config()', '按 parallelism 生成基础树', '写入初始 ShardingConfig'],
+  },
+  {
+    id: 'tx',
+    x: 270,
+    y: 52,
+    w: 194,
+    h: 72,
+    kind: 'moe',
+    strong: true,
+    lines: ['apply_transforms()', 'deepcopy → 冲突与拓扑排序', '改写 model · 校验① __post_init__'],
+  },
+  {
+    id: 'loader',
+    x: 530,
+    y: 52,
+    w: 200,
+    h: 72,
+    kind: 'op',
+    lines: ['ConfigLoader.load()', '追加 --override 到 imports', '应用启动项 · 校验② __post_init__'],
+  },
+  {
+    id: 'ov',
+    x: 798,
+    y: 52,
+    w: 200,
+    h: 72,
+    kind: 'comm',
+    strong: true,
+    lines: ['Trainer.__init__', 'import 并收集全部 claims', '节点冲突检查 → 替换 · 校验③'],
+  },
+  {
+    id: 'build',
+    x: 270,
+    y: 214,
+    w: 460,
+    h: 58,
+    kind: 'main',
+    lines: ['TrainingEngine / config.build() → Module._parallelize()', '构建 nn.Module、按最终 ShardingConfig 分布权重、绑定前向 SPMD 边界'],
+  },
+];
+
+const edges = [
+  { from: 'build_cfg', to: 'tx', label: 'model', lx: 228, ly: 76 },
+  { from: 'tx', to: 'loader', label: 'Config', path: 'M464 88 H 528', lx: 480, ly: 76 },
+  { from: 'loader', to: 'ov', label: '仅追加', lx: 746, ly: 76 },
+  { from: 'ov', to: 'build', label: '配置树定型', path: 'M898 124 V 243 H 732', lx: 786, ly: 232 },
+];
+---
+
+<FlowDiagram
+  id="tt-config-pipeline"
+  viewBox="0 0 1030 288"
+  minWidth={760}
+  groups={groups}
+  nodes={nodes}
+  edges={edges}
+  label="TorchTitan Transform 与 Override 的执行时间线"
+  caption="Transform 运行在 Recipe 阶段且只看 model 子树；Override 运行在 Trainer.__init__ 阶段，看到的是 Transform 之后的整棵 Trainer.Config，因此可以覆盖任意 Configurable。三次 __post_init__() 保证每道改写结束后配置仍然合法。"
+/>
