@@ -1,0 +1,306 @@
+---
+/**
+ * 「一步一变」交互演示：一棵 Qwen3 / Llama3 配置树如何经过 Transform（开 CP）与 Override（换 NPU 融合核），
+ * 再统一 build() + 并行切分，最后上卡跑进 train_step()。
+ * 拆成左右两张 SVG 面板（.sp-panel）：左栏是纯 Python 配置图纸，右栏是 build() 后的运行时模块，
+ * 宽屏并排显示，手机窄屏自动只展示当前步骤为 on 的面板。
+ *
+ * Props:
+ * - step?: number   传入则固定展示某一帧作为静态图（隐藏底部播放控件）
+ * - caption?: string 底部图注
+ */
+import StepPlayer from '../figures/StepPlayer.astro';
+import type { Step, ElState } from '../figures/StepPlayer.astro';
+
+interface Props {
+  step?: number;
+  caption?: string;
+}
+const { step, caption } = Astro.props;
+
+const showRun: Record<string, ElState> = {
+  'run-panel': 'on',
+  'run-title': 'on',
+  'run-meta': 'on',
+  'run-norm': 'on',
+  'run-attn': 'on',
+  'run-mlp': 'on',
+  'run-par': 'on',
+  'run-arr1': 'on',
+  'run-arr2': 'on',
+  'run-flow': 'hide',
+  'run-step': 'hide',
+};
+
+const hideRun: Record<string, ElState> = {
+  'run-panel': 'hide',
+  'run-title': 'hide',
+  'run-meta': 'hide',
+  'run-norm': 'hide',
+  'run-attn': 'hide',
+  'run-mlp': 'hide',
+  'run-par': 'hide',
+  'run-arr1': 'hide',
+  'run-arr2': 'hide',
+  'run-flow': 'hide',
+  'run-step': 'hide',
+};
+
+const base: Record<string, ElState> = {
+  'cfg-panel': 'on',
+  'cfg-title': 'on',
+  'cfg-root': 'on',
+  'cfg-model': 'on',
+  'cfg-norm-orig': 'on',
+  'cfg-norm-npu': 'hide',
+  'cfg-attn-orig': 'on',
+  'cfg-attn-cp': 'hide',
+  'cfg-mlp': 'on',
+  'cfg-other': 'on',
+  'badge-tx': 'hide',
+  'badge-ov': 'hide',
+  ...hideRun,
+};
+
+const steps: Step[] = [
+  {
+    title: '画施工图纸',
+    caption: '先由 build_model_config() 拼出一棵纯 Python 的 Trainer.Config 树，顺手把每层的分片规则写进配置。此时没建进程组，显存占用 0 MB。',
+    facts: ['显存：0 MB', '状态：纯 Python 对象'],
+    state: {},
+  },
+  {
+    title: 'Transform 开 CP',
+    caption: 'Recipe 调用 apply_transforms，把 decoder 层的单卡注意力替换成 CP 注意力。Transform 只看 model 子树，自动检查冲突并保证校验通过。',
+    facts: ['范围：只改 model', '单卡注意力 → CP 注意力'],
+    state: {
+      'cfg-attn-orig': 'hide',
+      'cfg-attn-cp': 'on',
+      'cfg-other': 'dim',
+      'badge-tx': 'on',
+    },
+  },
+  {
+    title: 'Override 换 NPU 核',
+    caption: '启动命令传 --override，在建模型前把图纸里的 RMSNorm 换成外部包的 NpuRMSNorm（带 local_spmd=True）。上游核心代码一行没改。',
+    facts: ['范围：整棵 Trainer.Config', '上游改动：0 行'],
+    state: {
+      'cfg-attn-orig': 'hide',
+      'cfg-attn-cp': 'on',
+      'cfg-norm-orig': 'hide',
+      'cfg-norm-npu': 'on',
+      'cfg-other': 'on',
+      'badge-tx': 'dim',
+      'badge-ov': 'on',
+    },
+  },
+  {
+    title: '照图 build 并切分',
+    caption: '图纸通过 __post_init__() 校验后，才建进程组、在 meta 设备上 build() 实例化，再由 Module._parallelize() 按图纸里的 ShardingConfig 统一做 TP/FSDP 切分。',
+    facts: ['零 monkey-patch', '自动过分片校验'],
+    state: {
+      'cfg-panel': 'dim',
+      'cfg-attn-orig': 'hide',
+      'cfg-attn-cp': 'on',
+      'cfg-norm-orig': 'hide',
+      'cfg-norm-npu': 'on',
+      ...showRun,
+    },
+  },
+  {
+    title: '上卡跑 train_step',
+    caption: '分配单卡显存并初始化权重后进入训练循环：NpuRMSNorm 直接跑昇腾融合核，CP 注意力跑跨卡通信，下游引擎一行分支都不用加。',
+    facts: ['无 if is_npu 污染', '随上游平滑升级'],
+    state: {
+      'cfg-panel': 'dim',
+      'cfg-attn-orig': 'hide',
+      'cfg-attn-cp': 'on',
+      'cfg-norm-orig': 'hide',
+      'cfg-norm-npu': 'on',
+      ...showRun,
+      'run-meta': 'dim',
+      'run-par': 'dim',
+      'run-flow': 'on',
+      'run-step': 'on',
+    },
+    flow: ['run-flow'],
+  },
+];
+---
+
+<StepPlayer
+  id="tt-cfg-evo"
+  label="TorchTitan 配置树经 Transform 与 Override 改写后落地训练的五步演进"
+  steps={steps}
+  base={base}
+  step={step}
+  caption={caption}
+>
+  <div class="sp-panels">
+    <!-- 左面板：纯 Python 施工图纸 -->
+    <div class="sp-panel" data-el="cfg-panel">
+      <svg viewBox="0 0 470 368" class="tt-evo">
+        <text class="ev-ttl" x="18" y="28" data-el="cfg-title">① 施工图纸（Trainer.Config · 纯 Python）</text>
+
+        <!-- 根节点 -->
+        <g class="ev-box ev-root" data-el="cfg-root">
+          <rect x="18" y="44" width="160" height="36" rx="7" />
+          <text class="ev-t" x="98" y="67" text-anchor="middle">Trainer.Config</text>
+        </g>
+
+        <!-- 树干 -->
+        <path class="ev-tree" d="M46 80 V 326" />
+        <path class="ev-tree" d="M46 112 H 78" />
+        <path class="ev-tree" d="M46 326 H 78" />
+
+        <!-- model 分组框 -->
+        <g data-el="cfg-model">
+          <rect class="ev-grp" x="78" y="92" width="376" height="202" rx="10" />
+          <text class="ev-grp-t" x="92" y="112">model.layers[0..L-1]（自带 ShardingConfig）</text>
+        </g>
+
+        <!-- RMSNorm：原版 vs NPU Override -->
+        <g class="ev-box ev-orig" data-el="cfg-norm-orig">
+          <rect x="96" y="124" width="340" height="44" rx="7" />
+          <text class="ev-t" x="112" y="144">RMSNorm.Config</text>
+          <text class="ev-s" x="112" y="160">原生 PyTorch 归一化</text>
+        </g>
+        <g class="ev-box ev-ov" data-el="cfg-norm-npu">
+          <rect x="96" y="124" width="340" height="44" rx="7" />
+          <text class="ev-t" x="112" y="144">NpuRMSNorm.Config</text>
+          <text class="ev-s" x="112" y="160">昇腾融合核 · derive() 保住分片 · local_spmd=True</text>
+        </g>
+        <g class="ev-badge ev-b-ov" data-el="badge-ov">
+          <rect x="344" y="130" width="84" height="20" rx="10" />
+          <text x="386" y="144" text-anchor="middle">@override</text>
+        </g>
+
+        <!-- Attention：单卡 vs CP Transform -->
+        <g class="ev-box ev-orig" data-el="cfg-attn-orig">
+          <rect x="96" y="180" width="340" height="44" rx="7" />
+          <text class="ev-t" x="112" y="200">VarlenInnerAttention.Config</text>
+          <text class="ev-s" x="112" y="216">单卡变长注意力</text>
+        </g>
+        <g class="ev-box ev-tx" data-el="cfg-attn-cp">
+          <rect x="96" y="180" width="340" height="44" rx="7" />
+          <text class="ev-t" x="112" y="200">UlyssesVarlenAttention</text>
+          <text class="ev-s" x="112" y="216">4 卡 CP 分布式注意力 · 继承原配置字段</text>
+        </g>
+        <g class="ev-badge ev-b-tx" data-el="badge-tx">
+          <rect x="344" y="186" width="84" height="20" rx="10" />
+          <text x="386" y="200" text-anchor="middle">Transform</text>
+        </g>
+
+        <!-- MLP -->
+        <g class="ev-box ev-orig" data-el="cfg-mlp">
+          <rect x="96" y="236" width="340" height="42" rx="7" />
+          <text class="ev-t" x="112" y="255">FeedForward（SwiGLU + Linear）</text>
+          <text class="ev-s" x="112" y="270">未改动，保持原生实现</text>
+        </g>
+
+        <!-- 其他 Configurable -->
+        <g class="ev-box ev-other" data-el="cfg-other">
+          <rect x="78" y="306" width="376" height="44" rx="7" />
+          <text class="ev-t" x="94" y="325">optim / loss / dataloader</text>
+          <text class="ev-s" x="94" y="341">Transform 看不见它们，但 @override 同样能换</text>
+        </g>
+      </svg>
+    </div>
+
+    <!-- 右面板：build() 后的运行时 -->
+    <div class="sp-panel" data-el="run-panel">
+      <svg viewBox="0 0 470 368" class="tt-evo">
+        <defs>
+          <marker id="tt-ev-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M0 0 L10 5 L0 10 z" />
+          </marker>
+        </defs>
+
+        <text class="ev-ttl" x="18" y="28" data-el="run-title">② 盖好的房子（build() → 并行切分 → 上卡跑）</text>
+
+        <!-- Step A: meta build -->
+        <g class="ev-box ev-meta" data-el="run-meta">
+          <rect x="18" y="46" width="434" height="42" rx="8" />
+          <text class="ev-t" x="235" y="65" text-anchor="middle">1. meta 设备 model_config.build()（零显存建空壳）</text>
+          <text class="ev-s" x="235" y="80" text-anchor="middle">直接造出改写后的 NpuRMSNorm 与 UlyssesVarlenInnerAttention</text>
+        </g>
+
+        <path class="ev-arr" d="M235 88 V 110" marker-end="url(#tt-ev-arr)" data-el="run-arr1" />
+
+        <!-- 运行中的一层模块 -->
+        <g class="ev-box ev-ov" data-el="run-norm">
+          <rect x="18" y="114" width="136" height="66" rx="8" />
+          <text class="ev-t" x="86" y="140" text-anchor="middle">NpuRMSNorm</text>
+          <text class="ev-s" x="86" y="159" text-anchor="middle">昇腾融合核</text>
+          <text class="ev-s" x="86" y="172" text-anchor="middle">local_spmd=True</text>
+        </g>
+
+        <g class="ev-box ev-tx" data-el="run-attn">
+          <rect x="172" y="114" width="144" height="66" rx="8" />
+          <text class="ev-t" x="244" y="140" text-anchor="middle">Ulysses CP Attn</text>
+          <text class="ev-s" x="244" y="159" text-anchor="middle">4 卡序列切分</text>
+          <text class="ev-s" x="244" y="172" text-anchor="middle">all-to-all 通信</text>
+        </g>
+
+        <g class="ev-box ev-orig" data-el="run-mlp">
+          <rect x="334" y="114" width="118" height="66" rx="8" />
+          <text class="ev-t" x="393" y="140" text-anchor="middle">FeedForward</text>
+          <text class="ev-s" x="393" y="159" text-anchor="middle">原生实现</text>
+          <text class="ev-s" x="393" y="172" text-anchor="middle">TP / FSDP 切分</text>
+        </g>
+
+        <!-- 第 4 步激活的流动箭头 -->
+        <g data-el="run-flow">
+          <path class="ev-flow" d="M154 147 H 170" marker-end="url(#tt-ev-arr)" />
+          <path class="ev-flow" d="M316 147 H 332" marker-end="url(#tt-ev-arr)" />
+        </g>
+
+        <path class="ev-arr" d="M235 180 V 204" marker-end="url(#tt-ev-arr)" data-el="run-arr2" />
+
+        <!-- Step B: parallelize + to_empty -->
+        <g class="ev-box ev-par" data-el="run-par">
+          <rect x="18" y="208" width="434" height="58" rx="8" />
+          <text class="ev-t" x="235" y="230" text-anchor="middle">2. model.parallelize() + to_empty() + init_weights()</text>
+          <text class="ev-s" x="235" y="249" text-anchor="middle">按图纸的 ShardingConfig 切分 TP/FSDP · 分配单卡显存 · 初始化权重</text>
+        </g>
+
+        <!-- Step C: train_step -->
+        <g class="ev-box ev-step" data-el="run-step">
+          <rect x="18" y="284" width="434" height="64" rx="8" />
+          <text class="ev-t" x="235" y="308" text-anchor="middle">3. trainer.train() → forward_backward() → optim_step()</text>
+          <text class="ev-s" x="235" y="328" text-anchor="middle">上游训练引擎无需一行 if is_npu，直接跑完前反向与权重更新</text>
+        </g>
+      </svg>
+    </div>
+  </div>
+</StepPlayer>
+
+<style>
+  .tt-evo { display: block; width: 100%; height: auto; }
+  .tt-evo marker path { fill: var(--cat-cyan); }
+  .ev-ttl { fill: var(--text); font-size: 12.5px; font-weight: 700; }
+  .ev-tree { fill: none; stroke: var(--border-2); stroke-width: 1.6; }
+  .ev-grp { fill: none; stroke: var(--border-2); stroke-width: 1.2; stroke-dasharray: 5 4; }
+  .ev-grp-t { fill: var(--muted); font-size: 10.5px; font-weight: 600; }
+
+  .ev-arr { fill: none; stroke: var(--text-2); stroke-width: 1.6; }
+  .ev-flow { fill: none; stroke: var(--cat-cyan); stroke-width: 2.2; }
+
+  .ev-box rect { stroke-width: 1.5; }
+  .ev-t { fill: var(--text); font-size: 12px; font-weight: 600; }
+  .ev-s { fill: var(--text-2); font-size: 10px; }
+
+  .ev-root rect { fill: var(--bg-2); stroke: var(--text-2); }
+  .ev-orig rect { fill: var(--bg-2); stroke: var(--border-2); }
+  .ev-other rect { fill: color-mix(in srgb, var(--cat-indigo) 10%, var(--bg-2)); stroke: var(--cat-indigo); }
+  .ev-tx rect { fill: color-mix(in srgb, var(--cat-emerald) 16%, var(--bg-2)); stroke: var(--cat-emerald); stroke-width: 1.9; }
+  .ev-ov rect { fill: color-mix(in srgb, var(--cat-amber) 16%, var(--bg-2)); stroke: var(--cat-amber); stroke-width: 1.9; }
+  .ev-meta rect { fill: color-mix(in srgb, var(--cat-cyan) 12%, var(--bg-2)); stroke: var(--cat-cyan); }
+  .ev-par rect { fill: color-mix(in srgb, var(--cat-indigo) 12%, var(--bg-2)); stroke: var(--cat-indigo); }
+  .ev-step rect { fill: color-mix(in srgb, var(--cat-emerald) 14%, var(--bg-2)); stroke: var(--cat-emerald); stroke-width: 1.8; }
+
+  .ev-b-tx rect { fill: color-mix(in srgb, var(--cat-emerald) 22%, var(--bg-2)); stroke: var(--cat-emerald); stroke-width: 1.1; }
+  .ev-b-tx text { fill: var(--cat-emerald); font-size: 10.5px; font-weight: 700; }
+  .ev-b-ov rect { fill: color-mix(in srgb, var(--cat-amber) 22%, var(--bg-2)); stroke: var(--cat-amber); stroke-width: 1.1; }
+  .ev-b-ov text { fill: var(--cat-amber); font-size: 10.5px; font-weight: 700; }
+</style>
