@@ -1,0 +1,128 @@
+---
+title: "显存在哪一步见顶？从 TorchTitan 的激活重算查到分块损失"
+description: "对照 MoE 的 w13 投影和大词表的 lm_head，读懂 torch_remat 的区域规则、ActivationStore 的卸载时序，以及分块反向怎样接回 Decoder。"
+pubDate: 2026-12-29 10:11:00
+categories: ["📝学习"]
+tags: ["TorchTitan", "训练系统", "性能优化"]
+series: torchtitan
+part: "显存与性能"
+order: 11
+draft: false
+---
+
+import TitanMap from '../../components/torchtitan/TitanMap.astro';
+import PerfLanes from '../../components/torchtitan/PerfLanes.astro';
+import PerfBars from '../../components/torchtitan/PerfBars.astro';
+
+假设每卡有 8,192 个 token，词表大小是 131,072。前面几十层 Transformer 都能跑过，一进交叉熵就显存不足。这时把所有 block 改成完全重算，可能依然无济于事。单是最后那张 BF16 词表分数矩阵，就得一次拿出 2 GiB 连续的逻辑空间。
+
+<TitanMap current={11} />
+
+先对照[显存账本](/2026/09/05/llm-memory-ledger/)分清持久状态和中间结果。这篇只追踪前向到反向之间的张量。一个问题是要把哪些中间结果留到反向，另一个问题是能否把当前操作拆小。这两项分别由 [TorchTitan 的激活重算策略](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/activation_remat.py) 和 [ChunkedLossWrapper](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/components/loss.py#L973-L1038) 处理。
+
+## 默认策略为什么挑中专家的第一层投影
+
+反向传播需要前向时的部分输入和输出。激活重算（rematerialization，简称 remat）保留一层的入口，等反向真正需要内部结果时，再执行一遍相应运算。模型代码通过 `remat.region` 给一段计算或通信命名，配方按名字选择哪些区域要保留结果。
+
+以 [MoE 路由专家](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/common/moe/moe.py#L162-L191) 为例。每个 token 选中多个专家，分发后共有 R 行。第一组投影 `w13` 同时产生门控和上投影两组特征，每组宽 F。激活函数把两组特征合成一组，再交给 `w2` 投回模型宽度。
+
+<PerfLanes label="反向回放时，哪些步骤可以直接复用" columns={["分发 token","w13 投影","激活函数","w2 投影","合并输出"]}
+  lanes={[["Default 默认策略","复用分发结果","+重算两组特征","重新计算","复用投影结果","复用通信结果"],["保存所有已声明区域","复用分发结果","+保留两组特征","重新计算","复用投影结果","复用通信结果"]]}
+  caption="以带专家并行通信区域的普通 MoE 为例。区域外的激活函数仍会执行。绿色标出两种策略真正不同的那一步。" />
+
+举个不含填充和丢弃的算例。2,048 个 token 各选 8 个专家，合计 16,384 行。设 F 为 2,048，`w13` 的 BF16 输出占 `16384 × 2 × 2048 × 2 = 128 MiB`。如果每个 token 只选 2 个专家，输出就降到 32 MiB。这是这些 token 合计产生的大小。开专家并行（EP）后，单卡要按实际收到的行数算。
+
+默认策略让这部分随专家数放大的中间结果在需要时重算。为什么还保留 `w2`？因为回放激活函数时已经重建了它的输入，再做一遍 `w2` 还要付出矩阵乘法的成本，未必能少留一块显存。上游在 [DefaultActivationRematConfig](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/activation_remat.py#L354-L399) 里给出了这一取舍。
+
+## 配方里的两种名字，匹配范围不同
+
+[ActivationRematConfig.apply](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/activation_remat.py#L272-L352) 遍历各个 block，把区域策略交给模块，再用 `torch_remat.checkpoint` 包住前向。这里的 checkpoint 只服务于反向回放，与存到磁盘的训练断点用途不同。
+
+配方有两层选择。`blocks` 用完整层名选中要单独调整的层。到了层内，`save_regions` 用相对区域名指定要保存的结果，`recompute_regions` 再列出其中需要重算的例外。
+
+| 配置 | 保留什么 |
+| --- | --- |
+| `activation_remat=None` | 不加这层重算包装，沿用普通自动求导 |
+| `DefaultActivationRematConfig()` | 保留已声明区域，排除 `*routed_experts.w13.*` |
+| `FullActivationRematConfig()` | 尽量重算，仍保留模型强制设置 `recompute=False` 的路由决策等结果 |
+| `ActivationRematConfig(...)` | 手写保留规则和重算例外，同一名字都匹配时重算优先 |
+
+假设只差一点显存就能跑通，先让前两层重算注意力核心。下面从保留全部已声明区域的策略出发，适合用来测试这一个改动。
+
+```python
+from torchtitan.distributed.activation_remat import (
+    ActivationRematConfig, BlockRematOverride,
+)
+
+config.activation_remat = ActivationRematConfig(
+    save_regions=["*"],
+    block_overrides=[
+        BlockRematOverride(
+            blocks=["layers.0", "layers.1"],
+            recompute_regions=["attention.inner_attention"],
+        )
+    ],
+)
+```
+
+`blocks` 要写原模型里的完整层名，流水线切段后也保留原编号。`recompute_regions` 用层内相对名称，可以带通配符。把 `layers.0` 拼到区域名前，规则可能悄悄失效。覆盖某个字段时，新的列表会替换旧列表，未指定的字段继续沿用基础策略。
+
+怎么确认真正命中了？[上游诊断示例](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/ACTIVATION_REMAT.md#diagnosing-the-effective-policy) 建议在已经应用策略的模型上围住一次前向。
+
+```python
+import torch_remat as remat
+
+with remat.collect_trace() as trace:
+    output = model(inputs, **model_kwargs)
+print(trace.format())
+```
+
+找 `attention.inner_attention` 后面的 `save` 和 `recompute`。多个 block 可以输出同名区域，排查时最好先缩小到目标层。接外部融合算子还要检查区域的嵌套关系。已有 `Linear` 自己声明了 `.linear`，再包一层强制保留的外部区域，反向回放就能直接取用外层的结果，无需再次进入内部算子，内部重算规则也就失去了作用。
+
+## ActivationStore 什么时候真能腾出显存
+
+重算一遍注意力太贵，也可以把要保留的结果先拷到主机内存。`offload_block_input` 管 block 的入口，`offload_regions` 管已保留区域。已经决定重算、无需保留的张量根本不会进入这条拷贝路径。
+
+<PerfLanes label="第 3 层激活在 GPU 和主机之间的往返" columns={["第 3 层前向","第 4 层前向结束","第 4 层收到输出梯度","第 3 层反向读取"]}
+  lanes={[["计算侧","产生待保存的激活","-确认拷完再释放","开始第 4 层反向","-等待读回完成"],["拷贝侧","启动 GPU → 主机","主机保留副本","启动主机 → GPU","提供恢复的张量"]]}
+  caption="虚线框是计算流可能等待的两个位置。发出异步拷贝请求时，原张量仍占显存。能否隐藏拷贝时间，要看相邻层有多少计算。" />
+
+[ActivationStore](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/ACTIVATION_STORE.md#how-it-works) 通过设备事件协调这些时刻。参数、与模型分段输入共享存储的张量、非普通 CUDA 张量，以及小于 1 MiB 的底层存储等都不走卸载。几个视图共用一块存储时，只拷一次。当前实现要求 CUDA，迁移硬件后端要先看 `apply` 中的设备校验。
+
+最后一层通常很快就开始反向，缺少下一层的计算来掩盖往返时间。[Llama 3 8B 配方](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan_recipes/models/llama3.py#L76-L101) 因此给最后一层单独关掉两项卸载。上游记录的实验在 4 张 GB300、每卡 8K token、整步 CUDA 图和 NUMA 绑定（让 CPU 就近访问内存）下，峰值少了 8.4 GiB，吞吐未变。换成流水线时，每段都有自己的最后一层，需要按分段重新选择。
+
+如果拷贝带宽吃紧，还能在保留区域上启用 [Float8Blockwise128Quantizer](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/ACTIVATION_STORE.md#quantized-storage)。128 个 BF16 值原占 256 字节，转换后占 128 字节，另加 4 字节的 FP32 缩放因子。量化会改变数值，同一块底层存储也只能选一种格式。若两个区域都保存它，选择量化时需同时覆盖两个区域。
+
+## 分块损失让完整的词表分数矩阵不必出现
+
+回到开头。输出投影 `lm_head` 把每个 token 的隐藏向量投到整个词表，得到的打分叫 logits。假设没有词表并行，本地张量是 `[8192, 131072]`。只要先算出整张矩阵，再去切交叉熵，就已经错过最大的节省机会。
+
+[TrainingEngine](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/training_engine.py#L522-L537) 发现损失是 `ChunkedLossWrapper` 后，把 `lm_head` 交给它调用，设 `_skip_lm_head=True` 让 Decoder 只返回隐藏状态。使用流水线时，只有持有末段的进程执行这一步。
+
+<PerfBars label="同一时刻一块 BF16 logits 的逻辑大小" unit="MiB"
+  rows={[["整段 · 8,192 行",2048],["4 块 · 每块 2,048 行",512],["8 块 · 每块 1,024 行",256]]}
+  caption="词表固定为 131,072。每块大小等于行数乘词表宽度再乘 2 字节。这里没有计算隐藏状态、梯度、临时 FP32 张量和权重。" />
+
+把配方里原有的非分块损失包起来，保留原有的损失参数。
+
+```python
+from torchtitan.components.loss import ChunkedLossWrapper
+
+config.loss = ChunkedLossWrapper.Config(num_chunks=8, loss_fn=config.loss)
+```
+
+[循环内部](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/components/loss.py#L1096-L1235) 最关键的是何时调用反向。以 Decoder 和输出层都可训练为例。
+
+1. 沿本地 token 维切分隐藏状态和标签。每块隐藏状态先 `detach`，再开启求梯度，暂时切断通向 Decoder 的路径。
+2. 每块分别经过 `lm_head` 和损失函数，使用同一份全局有效 token 计数。立刻做这块的反向，把隐藏状态梯度写回预分配缓冲区里的对应位置。这样下一块无需保留上一块完整的计算图。
+3. 外层训练器对总损失做反向时，`_DecoderOutputGradientBackProp` 把拼好的梯度交回 Decoder。前面的 Transformer 层只需一起反向一次。
+
+<PerfLanes label="逐块反向如何接回 Decoder" columns={["切块时","第 1 块反向","其余块反向","外层反向"]}
+  lanes={[["输出层路径","detach 切断连接","求第 1 块梯度","每块都立即反向","已累积输出层梯度"],["Decoder 路径","保留原隐藏状态","+填入梯度缓冲区的第 1 段","+依次填满剩余各段","接回完整梯度并反向一次"]]}
+  caption="绿色表示隐藏状态梯度的写入位置。最后一步由 _DecoderOutputGradientBackProp 把缓冲区里的梯度交给原计算图。" />
+
+这也解释了两个限制。第一，当前实现要求本地 token 数能被块数整除。开上下文并行后要拿切分后的长度检查。第二，输出层梯度在循环里已经产生，不能指望在循环外给总损失乘一个系数就能追溯调整它们。
+
+分得越细，矩阵越小，内核启动次数越多。FSDP2 还要靠 [fsdp_partial_backwards](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/fsdp_lifecycle.py#L45-L113) 让输出权重跨块保持收齐状态，避免每块都重新收集。切到模型存储后端 [FlexShardConfig](/2026/12/29/torchtitan-10-flex-shard/) 时，本版本会直接拒绝这个包装器。
+
+调试时，先在缩短序列的基准上比较损失、输出层梯度和第一层梯度，再恢复长序列测峰值。如果峰值随 Transformer 层数累积，优先看区域保留和卸载。如果只在词表投影处陡升，先把块数从 1 调到 4、8，记录峰值与每秒处理的有效 token 数。能容纳目标序列后，再用吞吐决定保留哪一档。

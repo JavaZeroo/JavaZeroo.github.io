@@ -1,0 +1,98 @@
+---
+title: "TorchTitan 的 FSDP2 怎样决定一层权重留多久"
+description: "跟踪一块 256 MiB 的权重，从分片、预取到反向释放，解释为什么开流水线会改变默认值，以及 HSDP 的两次梯度同步各等到哪一步。"
+pubDate: 2026-12-29 10:09:00
+categories: ["📝学习"]
+tags: ["TorchTitan", "训练系统", "性能优化"]
+series: torchtitan
+part: "显存与性能"
+order: 9
+draft: false
+---
+
+import TitanMap from '../../components/torchtitan/TitanMap.astro';
+import PerfLanes from '../../components/torchtitan/PerfLanes.astro';
+import PerfBars from '../../components/torchtitan/PerfBars.astro';
+
+把训练从普通数据并行改成流水线并行（PP），每张卡上的层数少了，显存峰值却没有按比例下降。翻开配方，`reshard_after_forward` 仍是 `"default"`。这个词在两次运行里选了不同的路径。要估算峰值，先看一次前向结束后，哪几层的完整权重还在。
+
+<TitanMap current={9} />
+
+下文沿着 [TorchTitan 55ef5a1 的 Decoder](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/common/decoder.py#L229-L255) 看全分片数据并行（FSDP2）。想先算参数、梯度和优化器状态的总量，可以对照[数据并行与 ZeRO](/2026/09/05/llm-dp-zero/)。
+
+## 先把「完整权重」的范围定下来
+
+看一层输出维度为 16,384、输入维度为 8,192 的线性层。假设权重以 BF16 保存和计算，每元素 2 字节，整块重 `16384 × 8192 × 2 = 256 MiB`。下面的算例都不算偏置、填充和临时缓冲区。
+
+先沿输出维做 2 路张量并行（TP），每张卡只负责其中 8,192 行，矩阵乘法需要 128 MiB。再在每组相同 TP 坐标的卡上做 4 路 FSDP，空闲时每张卡存 2,048 行，只有 32 MiB。算到这一层时，四张卡用 All-Gather 互换分片，各自凑齐 **128 MiB**，另外一半输出仍交给另一个 TP 分组。
+
+<PerfBars label="同一块权重在三个范围内有多大" unit="MiB"
+  rows={[["全局权重 · 16,384 行",256],["单个 TP 坐标计算所需 · 8,192 行",128],["单卡空闲时保留 · 2,048 行",32]]}
+  caption="比较的是三种视角下的逻辑大小。不能把三条相加当成单卡峰值。使用 FP32 主权重时，还要按实际存储精度重算。" />
+
+这个顺序写在 [BaseModel.parallelize](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/base/model.py#L148-L175) 里。先用 `_parallelize` 确定计算布局，再应用激活重算，最后调 `_apply_fsdp`。Decoder 解析通信组后，把工作交给 `parallelism_context.storage_sharding.apply_to_decoder`。默认实现是 `FullyShardConfig`。这个配置对象直接提供分片和裁剪梯度的方法，无需再 `build()`。
+
+[resolve_fsdp_mesh](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/fsdp.py#L227-L278) 还解答了「四路从哪儿来」。普通 Decoder 开了上下文并行（CP）时，`dp_shard=2`、`cp=2` 合起来就有四路。其中 `dp_shard` 是常规分片轴，`dp_replicate` 是副本轴。副本组持有相同的分片，不能再用副本数平摊这 32 MiB。开专家并行（EP）后，带 EP 布局的专家参数另走专家分片轴 `edp_shard`。同一层里，注意力权重和专家权重可以用不同的分片组。
+
+## 分组边界和分片维度怎样确定
+
+如果每个小矩阵都单独发起一次通信，启动开销会积少成多。如果把整台机器负责的层一次收齐，又会占住大量显存。[decoder_storage_sharding_units](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/fsdp.py#L110-L224) 把这个选择放在模型层。一个 `StorageShardingUnit` 记录一组模块、前向后的释放策略，以及要特殊处理的切分维度。
+
+| 模块 | FSDP2 如何分组 | `default` 下前向结束时 |
+| --- | --- | --- |
+| 普通 Transformer block | 每个 block 一组 | 无 PP 时释放完整权重，有 PP 时保留 |
+| 不共享权重的输入嵌入 | 单独一组 | 跟随普通 block |
+| 末尾归一化和输出投影 | 两者一组 | 保留，马上就要反向 |
+| 输入嵌入与输出投影共享权重 | 输入嵌入、末尾归一化、输出投影合成一组 | 保留，避免两个分组重复收集共享参数 |
+| 剩余参数 | 最后由 `fully_shard(model)` 接管 | 根模块单独处理 |
+
+这里说的释放，只释放计算用的完整副本。各卡自己的分片还在。`"always"` 和 `"never"` 分别要求上述显式分组前向后释放或保留，根模块这次调用没有传入这两个选项。
+
+**放在一组，不代表每个张量都沿第 0 维切。** 假设把门控前馈网络的两套投影堆成 `[2, 8192, 4096]`。沿第 0 维分给四卡，连四个非空切片都凑不齐。`linear_param_shard_placements` 对这种堆叠权重选倒数第二维，每卡得到 `[2, 2048, 4096]`，两套投影都在。分组专家的矩阵还会多一个专家维，代码同样检查专家数是否足以分给所有分片。
+
+## 前向后多留一份权重，能省哪次通信
+
+回到 128 MiB 的 TP 局部权重。先只看一个普通 block 里这块矩阵的一次前反向。四卡各有 32 MiB，每轮 All-Gather 每卡还需要从其他卡拿 96 MiB 的有效数据。
+
+<PerfLanes label="跟踪同一块矩阵的计算副本" columns={["前向前","前向后","反向前","反向后"]}
+  lanes={[["always","收齐 128 MiB","释放副本","+再收 96 MiB","仅留分片"],["never","收齐 128 MiB","+保留 128 MiB","直接复用","仅留分片"]]}
+  caption="按时间向下读。绿色标出代价落在哪里。假定反向需要权重，结束后正常重新分片，没有延迟梯度归约。" />
+
+前者拿时间换空间，后者每卡少收一次 96 MiB。这里按接收的有效载荷计算，实际链路流量还与通信算法有关。假如有 12 层都保留这样一块副本，光这些副本就是 `12 × 128 = 1536 MiB`。算峰值还要看它们是否同时存活，以及是否和前向预取、反向梯度缓冲区重叠。
+
+PP 会把一批样本拆成多个微批。一个流水段连续接到几个前向任务时，反复释放再收齐会反复等待通信。所以 [默认策略](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/fsdp.py#L310-L335) 会把开了 PP 的普通 block 的 `"default"` 解析为底层参数 `reshard_after_forward=False`，让前向结束时保留计算副本。具体能复用几次，得看该段前向与反向怎样交错。
+
+在已有的 FSDP2 配方中，可以单独做这个对照。改完后沿用配方原有校验和构建流程。
+
+```python
+# config 是 Python 配方返回的 Trainer.Config
+from dataclasses import replace
+
+config.parallelism.storage_sharding = replace(
+    config.parallelism.storage_sharding,
+    reshard_after_forward="always",
+)
+```
+
+## 提前收下一层时，当前层到底在做什么
+
+即使决定释放，下一次收集也有机会和计算并行。[FullyShardConfig.apply_to_decoder](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/storage_sharding/fsdp.py#L170-L215) 在开启 EP 或设置 `unshard_in_current_stream=True` 时，显式登记相邻模块的预取关系。普通稠密模型默认依赖 FSDP 自身的调度。
+
+<PerfLanes label="显式预取的方向随反向传播翻转" columns={["前向到第 3 层","前向到第 4 层","反向到第 4 层","反向到第 3 层"]}
+  lanes={[["计算","算第 3 层","算第 4 层","求第 4 层梯度","求第 3 层梯度"],["准备权重","+收第 4 层","收第 5 层","+收第 3 层","收第 2 层"]]}
+  caption="只画第 3、4 层的计算，绿色标出它们彼此预取权重的时刻。假定下一层需要重新收集。两列表示调度希望重叠的工作，实际能盖住多少通信要看设备时间线。" />
+
+EP 可能触发从设备到主机的同步，拖迟隐式预取。另一种情况是分配器在多个流之间留下显存碎片。`unshard_in_current_stream` 让缓冲区在计算流的显存池里分配，再利用显式预取提前发起收集。代价是收集前的拷贝和类型转换不能再与计算重叠。带多模态编码器的模型和 Flux 还有额外限制，见[存储分片协议](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/storage_sharding/protocol.py#L48-L112)。
+
+对称内存让通信组内的卡可以访问彼此对应的缓冲区。如果在新硬件上试这条通信路径，注意 `symm_mem_scope="dense"` 的粒度。它会跳过含路由专家的整个混合专家（MoE）分组，连同组里的注意力也跳过。抓不到对应通信时，先看分组边界。
+
+## 梯度累积还会改变另一段生命周期
+
+打开混合分片数据并行（HSDP）后，一次梯度同步分两步。先在分片组里用 Reduce-Scatter 把梯度求和并分给各卡，再在副本组里用 All-Reduce 把相同分片求和。无 PP 时，一个微批组就是一次本地前反向。有 PP 时，它包括一次流水线调度里的多个微批。假设每步累积四个微批组，[训练引擎](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/training_engine.py#L833-L899) 有两种不同的延迟方式。
+
+- HSDP 默认只在第四组打开副本间的 All-Reduce。前面三组仍可以做分片组的 Reduce-Scatter。
+- 非 PP 路径打开 `defer_gradient_reduction` 后，前面三组还会关闭梯度同步和反向后的重新分片。完整梯度要在本地累积，权重也可能留得更久。PP 通过 `finalize_gradients` 把时机传给调度器。
+
+对齐单卡结果时，还有一个容易重复的除法。TorchTitan 把 FSDP 的梯度除数设为 1，损失已经按全局有效 token 数归一化。如果新后端默认把规约结果再除以组大小，训练仍能跑，但梯度会系统性变小。
+
+回到开头的峰值问题。固定微批、序列长度、精度和流水线调度，先对照 `default` 与 `always` 的峰值和每层 All-Gather 次数。如果前向末尾的峰值下降、反向前多出收集，就找到了保留权重的代价。接着单独切换延迟归约，观察第二个微批开始前的常驻显存。最后才调整预取，比较预热后每步耗时和通信结束到矩阵乘法开始之间的等待。分三次试，才能知道省下的是权重副本、梯度，还是等待时间。

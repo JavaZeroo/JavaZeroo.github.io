@@ -1,0 +1,32 @@
+---
+/** 一个 8 行 6 列的权重矩阵，训练端按行切 4 份，生成端按列切 2 份。 */
+---
+<figure class="rl-shards">
+  <svg role="img" viewBox="0 0 364 301" aria-label="每个训练进程给两个生成进程各提供一块 2 行 3 列的权重" style="min-width:0">
+    <text x="185" y="20" text-anchor="middle" font-weight="600">生成端按列读取</text>
+    {[0,1].map((g) => (
+      <g transform={`translate(${88+100*g} 0)`}>
+        <text x="47" y="44" text-anchor="middle">{`G${g} · 列 ${g*3}–${g*3+2}`}</text>
+        {[0,1,2,3].map((t) => (
+          <g transform={`translate(0 ${55+50*t})`}>
+            <rect width="94" height="44" rx="4" fill={g?'var(--cat-cyan)':'var(--cat-emerald)'} fill-opacity=".12" stroke={g?'var(--cat-cyan)':'var(--cat-emerald)'}/>
+            {[0,1,2,3,4,5].map(j=><circle cx={20+(j%3)*27} cy={13+Math.floor(j/3)*18} r="4" fill="var(--text-2)"/>)}
+          </g>
+        ))}
+        <path d="M47 253 v16 m-5 -5 l5 5 5 -5" stroke="var(--text)" fill="none"/>
+        <text x="47" y="289" text-anchor="middle">{`G${g} · 8 × 3`}</text>
+      </g>
+    ))}
+    {[0,1,2,3].map(i=><g transform={`translate(0 ${82+50*i})`}>
+      <text x="79" y="0" text-anchor="end">{`T${i} · 行 ${2*i}–${2*i+1}`}</text>
+      <text x="291" y="0">2 × 6</text>
+    </g>)}
+  </svg>
+  <figcaption>训练端 T0 至 T3 各有两行。每个小圆点代表一个元素，每个色块是一次读取所需的交集。</figcaption>
+</figure>
+<style>
+  .rl-shards { border:1px solid var(--border); border-radius:var(--r); background:var(--surface); padding:.8rem; }
+  .rl-shards svg { display:block; width:100%; max-width:460px; margin:0 auto; font-family:var(--font-sans); }
+  .rl-shards text { fill:var(--text); font-size:13px; }
+  .rl-shards figcaption { margin-top:.85rem; color:var(--text-2); text-align:center; font-size:.88rem; }
+</style>

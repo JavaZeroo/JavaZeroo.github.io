@@ -1,0 +1,130 @@
+---
+title: "GraphTrainer 怎样把前向、反向和通信放进同一张图"
+description: "沿一份 Llama 3 配方跟踪 SimpleFSDP 和 FX 联合图。看显存策略怎样改写张量依赖，四个微批如何共用权重，以及 GraphPP 为什么又要把图拆开。"
+pubDate: 2026-12-29 10:23:00
+categories: ["📝学习"]
+tags: ["TorchTitan", "训练系统", "性能优化"]
+series: torchtitan
+part: "扩展实践"
+order: 23
+draft: false
+---
+
+import TitanMap from '../../components/torchtitan/TitanMap.astro';
+import PerfLanes from '../../components/torchtitan/PerfLanes.astro';
+import PerfBars from '../../components/torchtitan/PerfBars.astro';
+
+假设你要给一个新后端写优化。前向里先收齐一层权重，反向又收了一次。你想试试多保留一份权重，省掉第二次通信，同时把另一个很大的激活挪到 CPU。怎样在改代码前看清两个张量各自的最后一次使用，还能知道改完有没有引入新的通信？
+
+<TitanMap current={23} />
+
+[局部编译和设备图回放](/2026/12/29/torchtitan-12-compile-and-graphs/) 可以优化函数或减少提交开销。要直接查看并改写前向到反向之间的依赖，TorchTitan 还提供了实验性的 [GraphTrainer](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/experiments/graph_trainer/README.md)。这里说的图是 PyTorch FX 计算图。节点代表操作，连线代表一个操作把结果交给另一个操作。下文按 `55ef5a1` 的实现讨论。
+
+## 从一份可运行的配方找到不同的入口
+
+上游自带 [Llama 3 小模型配方](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan_recipes/tests/graph_trainer/llama3.py#L36-L42)。在已经准备好对应 PyTorch nightly、TorchTitan 依赖、测试数据和四张 GPU 的环境中，可以从仓库根目录启动。
+
+```bash
+NGPU=4 MODULE=torchtitan_recipes.tests.graph_trainer.llama3 \
+  CONFIG=graph_trainer_llama3_debugmodel ./run_train.sh
+```
+
+这个配方先取得标准训练配置，再调用 [to_graph_trainer_config](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/experiments/graph_trainer/configs.py#L346-L386)。返回的 `GraphTrainer.Config` 沿用原训练器的数据和优化器配置，把模型替换成能接入图训练的版本。为什么还要动损失函数？因为跟踪器必须看到输出层的梯度怎样流回模型。
+
+<PerfLanes label="两条路径在什么时候决定计算和通信" columns={["转换配置","并行化模型","构建前反向","执行训练"]}
+  lanes={[["标准 Trainer","选择局部编译区域","应用重算和 FSDP2","按模块调用，钩子调度通信","可选设备图回放"],["GraphTrainer","清空命名编译区域","应用 SimpleFSDP","+跟踪 FX 图并改写节点","执行改写后的图，也可再捕获设备图"]]}
+  caption="绿色标出 FX 图的构造步骤，框架可以在这里改写依赖关系。负责重复提交设备工作的设备图（例如 CUDA 图）即使关闭，也不影响 FX 图的构造。" />
+
+转换还有两个关键动作。首先关闭 Linear 在原地向 `weight.grad` 累加梯度的选项。其次，若原配方用了[分块损失](/2026/12/29/torchtitan-11-remat-and-loss/)，换成 `ChunkedLossWrapperWithParamGrads`，让输出层参数的梯度成为显式结果。两处改动都把隐藏在 Python 对象里的更新，变成跟踪器可以连接的数据。
+
+## SimpleFSDP 怎样把权重收集变成图节点
+
+[GraphTrainerModel.parallelize](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/experiments/graph_trainer/model.py#L29-L72) 先设置模块标记、应用计算布局，再安装 SimpleFSDP。标准 FSDP2 依靠模块钩子管理权重副本，SimpleFSDP 则让读取参数这个动作本身包含分布式计算。
+
+以纯分片数据并行为例。[_UnshardAndReduceGradFunction](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/experiments/graph_trainer/simple_fsdp.py#L329-L397) 在前向用本地分片恢复 DTensor 的布局描述，再把分片布局转换成复制布局。各卡通过 All-Gather 收齐权重。反向时每张卡只贡献了一部分梯度，代码给它标记 `Partial(sum)`，再转回分片布局，对应 Reduce-Scatter。
+
+<PerfLanes label="一块权重在联合图里的两条依赖链" columns={["进入操作","布局转换","交给下游"]}
+  lanes={[["沿前向读","权重分片","+收齐权重","供矩阵乘法使用"],["沿反向读","每卡的局部梯度","+求和并分片","供优化器更新"]]}
+  caption="左右两列各自从上往下读。反向列从矩阵乘法产生梯度时开始。绿色标出的通信进入 FX 图后，图改写程序可以按依赖关系调整通信位置。" />
+
+无流水线、单微批时，入口 [make_fwd_bwd_step](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/experiments/graph_trainer/spmd_graph_builder.py#L62-L110) 依次跑模型、损失和参数梯度计算。`minimal_fx_tracer` 把这三段跟踪成联合图。默认图的输出包含损失和各参数梯度。图改写程序可以从任一反向节点往回找，看到它依赖的是哪个前向操作。
+
+若设 `compile.trace_optimizer_step=True`，梯度裁剪和参数更新也进入联合图，输出改成损失与梯度范数。外层只读取已记录的梯度范数，避免重复更新。这个版本不允许它与梯度累积、流水线并行、预编译产物或静默数据损坏重放（SDC replay）等功能组合。尤其是重放，一旦图里已经做过更新，再跑一遍就会多改一次参数。
+
+## 显存策略怎样改变图里的连线
+
+假设前向产生一个大张量 A，反向的两个算子都要读它。它们之间隔着几十层计算。对 A 有三种选择。
+
+| 策略 | 联合图里发生什么变化 | 主要代价 |
+| --- | --- | --- |
+| 保留 | 反向两个算子继续读原来的 A | GPU 要一直留着 A |
+| 重算 | 在反向读取前，复制生成 A 所需的运算 | 额外计算，还要保留重算所需输入 |
+| 卸载 | 在前向插入传到 CPU 的操作，在反向插入读回与等待操作 | 主机内存占用及传输时间 |
+
+这些改动由一系列图变换（pass）完成。[默认顺序](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/experiments/graph_trainer/passes.py#L256-L280) 先标记内存策略，再插入 CPU 卸载、选择性重算，最后处理混合专家模型（MoE）的分页存储。顺序有实际后果。若先改写分页读取，再复制前向运算用于重算，新复制的节点可能仍指向原来的大张量。哪怕只有这一条引用，原存储也不能提前释放。
+
+`compile.memory_policy` 是主要入口。`"none"` 可用作不重算的基准，`"default"` 优先保留代价高的运算，`"full"` 尽量重算，`"min_cut"` 用图的最小割选择要跨过前反向边界的张量。选择性激活重算（Selective Activation Checkpointing，简称 SAC）还可以与其他策略结合。要尝试卸载，选择 `"sac_and_offload"` 并用 `cpu_offload_budget_gb` 限制每个进程的主机内存预算。标准训练器依赖保存张量的钩子来卸载，这些钩子在跟踪后的执行中不会照常触发。
+
+还有一种特殊浪费。给每个专家预留固定容量后，真实 token 数可能远小于分配的行数。`"sac_and_paged_stash"` 尝试只为实际使用的行保留分页存储。假设某个张量有 1,024 行容量，只有 257 行有效，每页容纳 64 行。
+
+<PerfBars label="一个专家的激活要跨过前反向边界，需保留多少行" unit="行"
+  rows={[["固定容量",1024],["按 64 行分页 · 向上取整到 5 页",320],["真正有效的 token",257]]}
+  caption="这是单个张量按行计的示意。第 5 页只用到一行，余下 63 行仍占空间。全局缓冲区还要考虑流水线中同时存活的激活和预留余量。" />
+
+这种策略有[静态容量和溢出处理要求](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/experiments/graph_trainer/configs.py#L113-L177)。如果页面不够，反向可能拿不到正确的激活，继续更新就会污染训练。打开分页后，既要检查显存峰值，也要核对溢出标记和实际调度。
+
+## 四个微批如何共用一份完整权重
+
+显存策略决定激活留多久，参数和梯度还有自己的调度。先看没有流水线的单程序多数据（SPMD）路径。这个模式让各进程用同一程序处理不同数据。假设一次更新累积四个微批，并启用 FSDP。默认 [SPMDGradientAccumulationConfig](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/experiments/graph_trainer/configs.py#L49-L107) 把权重收集放在首个微批，把梯度归约放在最后一个微批。
+
+<PerfLanes label="四个微批各自执行哪些通信" columns={["微批 1","微批 2","微批 3","微批 4"]}
+  lanes={[["每个微批都通信","收齐、计算、归约","收齐、计算、归约","收齐、计算、归约","收齐、计算、归约"],["首尾通信","+收齐、计算","复用权重并累积","复用权重并累积","+计算、归约"]]}
+  caption="按一个 FSDP 分组画出微批之间的边界，省略微批内部的操作。右列完整权重与未归约的梯度要跨微批存活，最后再释放。" />
+
+如果这种复用导致显存不足，可以让每个微批自行处理通信。用已经转换好的 GraphTrainer 配方设置下面两个字段。
+
+```python
+accum = config.compile.spmd_gradient_accumulation
+accum.fsdp_param_unshard_mode = "every_microbatch"
+accum.fsdp_grad_reduce_mode = "every_microbatch"
+```
+
+两项必须成对修改。[调度构造器](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/experiments/graph_trainer/graph_pp/pipeline.py#L129-L146) 会拒绝「只在第一批收齐、每批都归约」等混搭。改完既要看 All-Gather 和 Reduce-Scatter 的次数，也要看梯度峰值和浮点归约顺序是否改变。
+
+开启流水线并行（PP）后，假设第 1 段把微批 A 的前向结果交给了第 2 段。A 的反向梯度还没传回来，这段时间可以先跑微批 B 的前向。如果每次都只能调用一张完整的前反向联合图，调度器就没法把 B 插在 A 的前向和反向之间。因此 GraphPP 把本地流水段的图拆成前向、反向和通信等独立动作。它沿用 PyTorch 流水线调度，按计划调用对应图。一个流水段的 `UNSHARD` 和 `RESHARD` 可能各执行多次。当前 [GraphPP 校验](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/experiments/graph_trainer/graph_pp/pipeline.py#L196-L222) 要求支持运行时动作的调度，例如 `Interleaved1F1B`，并拒绝 `reshard_after_forward="always"` 和预编译目录。
+
+## 第一个自定义 pass 怎样检查图节点
+
+建议从只读检查开始。下面这段放在自定义 Python 配方模块里，统计当前联合图里出现的函数调用。`example_inputs` 供需要检查输入形状的变换使用，这里暂时不用。
+
+```python
+from collections import Counter
+from torchtitan.experiments.graph_trainer.registry import register_graph_pass
+from torchtitan_recipes.tests.graph_trainer.llama3 import (
+    graph_trainer_llama3_debugmodel,
+)
+
+@register_graph_pass
+def inspect_calls(gm, example_inputs):
+    calls = Counter(str(n.target) for n in gm.graph.nodes
+                    if n.op == "call_function")
+    print(calls.most_common(12))
+    return gm
+
+def inspect_llama():
+    config = graph_trainer_llama3_debugmodel()
+    config.compile.extra_passes = [inspect_calls.__name__]
+    return config
+```
+
+把以上代码保存为仓库根目录下的 `inspect_graph.py`，沿用前面的小模型环境启动。
+
+```bash
+NGPU=4 MODULE=inspect_graph CONFIG=inspect_llama ./run_train.sh
+```
+
+这里打印的是图里出现次数最多的 12 个调用目标，不能把次数当耗时。[注册的变换](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/experiments/graph_trainer/README.md#registered-graph-passes) 默认在重算、通信分桶与重排之后、Inductor 编译之前执行。一个算子出现两次，可能是前面已经复制了它做重算。替换成自定义内核时，保留原节点的元信息，特别是 `node.meta["val"]` 中描述形状和类型的 FakeTensor、模块路径和前反向标记，否则后续变换可能认不出它。
+
+验证改写可以分三轮。先保持默认的区域编译，记录同一输入下的损失、梯度范数和权重更新。然后只加自己的 pass，检查目标节点和通信顺序。最后再单独尝试 `inductor_compilation="full"` 或 `numerics_changing_optim=True`，这些选择可能改变浮点结果。若主要耗时来自大规模任务启动，还可评估[单进程预编译](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/experiments/graph_trainer/README.md#pre-compile-compile-on-one-rank)。改变 PyTorch 或 CUDA 版本、模型结构或并行配置之后，需要重新生成产物。
+
+回到最初的需求。只想控制前向后保留权重，标准 FSDP2 已经有相应的配置。要判断一份激活的最后一个消费者是谁、移动通信之后哪条依赖仍在等待，就值得去看 GraphTrainer 的联合图。先把观察点放在图改写前后，再决定是否需要换底层内核。

@@ -1,0 +1,32 @@
+---
+/** 以六个组为例，切换是否启用 FIFO 窗口。每次取组后，空位仍归训练批占用。 */
+---
+<figure class="rl-fifo" aria-label="切换调度策略，观察第 2 组未完成时可选的组">
+  <input type="radio" name="titan-rl-window" id="rl-bounded" checked />
+  <label for="rl-bounded">窗口为 3 组</label>
+  <input type="radio" name="titan-rl-window" id="rl-open" />
+  <label for="rl-open">不限制窗口</label>
+  <div class="rl-rail">
+    {['已取', '已取', '慢组', '可取', '可取', ''].map((type,i) => (
+      <div class="rl-slot"><b>{i}</b>
+        {type || <><span class="rl-limit">挡住</span><span class="rl-greedy">可取</span></>}
+      </div>
+    ))}
+  </div>
+  <div class="rl-limit">窗口从第 2 组开始，覆盖 2、3、4。取走 3 和 4 后仍要等 2。</div>
+  <div class="rl-greedy">取走 3 和 4 后还能取 5。第一批 0、1、3 更新完权重后，又能补进 6、7、8 三组。如果它们很快完成，还能继续超过第 2 组。</div>
+  <figcaption>每步收 3 组。0 和 1 已进入第一批，此时第 2 组最早入队且尚未完成。</figcaption>
+</figure>
+<style>
+  .rl-fifo { padding:1rem; line-height:1.6; background:var(--surface); border:1px solid var(--border); border-radius:var(--r); font-size:.92rem; }
+  .rl-fifo input { accent-color:var(--cat-emerald); cursor:pointer; }
+  .rl-fifo label { margin:0 .7rem 0 .2rem; cursor:pointer; }
+  .rl-rail { display:grid; grid-template-columns:repeat(6,1fr); gap:.24rem; margin:1.1rem 0; }
+  .rl-slot { padding:.5rem 0; border-radius:6px; text-align:center; background:var(--bg-2); color:var(--text-2); font-size:clamp(.8rem,3.3vw,1rem); border:1px dashed var(--border); }
+  .rl-slot b { display:block; font-size:1.1rem; }
+  .rl-slot:nth-child(3) { border:2px solid var(--cat-amber); background:color-mix(in srgb, var(--cat-amber) 12%, var(--bg-2)); }
+  .rl-slot:nth-child(4), .rl-slot:nth-child(5), #rl-open:checked ~ .rl-rail .rl-slot:last-child { border:2px solid var(--cat-emerald); background:color-mix(in srgb, var(--cat-emerald) 10%, var(--bg-2)); }
+  #rl-open:checked ~ .rl-limit, #rl-open:checked ~ .rl-rail .rl-limit,
+  #rl-bounded:checked ~ .rl-greedy, #rl-bounded:checked ~ .rl-rail .rl-greedy { display:none; }
+  .rl-fifo figcaption { margin-top:.8rem; color:var(--text-2); font-size:.88rem; text-align:center; }
+</style>

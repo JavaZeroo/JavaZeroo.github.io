@@ -1,0 +1,85 @@
+---
+title: "一次更新要读几个微批？沿 Trainer 和 TrainingEngine 走完一个训练步"
+pubDate: 2026-12-29 10:03:00
+description: "把全局 token 预算拆成数据并行、流水线微批和梯度累积三部分。用交互计算器核对整除条件，再跟踪损失分母、前反向和权重更新。"
+categories: ["📝学习"]
+tags: ["TorchTitan","训练系统","梯度累积","流水线并行"]
+series: torchtitan
+part: "配置与扩展"
+order: 3
+draft: false
+---
+
+import TitanMap from '../../components/torchtitan/TitanMap.astro';
+import TracePath from '../../components/torchtitan/TracePath.astro';
+import BatchMeter from '../../components/torchtitan/BatchMeter.astro';
+
+在数据迭代器旁打一个断点，发现一次参数更新之前，每个进程连续取了四次数据。你以为梯度累积了四次，日志却说只累积了两次。两边都对。要把数字对上，需要先看一组里面有几个微批。
+
+<TitanMap current={3} />
+
+## 为什么 Trainer 要分两次初始化引擎
+
+从 [train.py](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/train.py) 看，常规训练只需要加载配方、构造 `Trainer`，然后调用 `train()`。再往下读，有个看起来绕远的地方。`Trainer` 创建了 `TrainingEngine`，却没有立即建模型。它先回到自己的构造函数，把数据加载器准备好，再调用 `engine.initialize()`。
+
+<TracePath label="Trainer 和 TrainingEngine 之间的初始化顺序" rows={[
+  ["Trainer","复制模型配置，应用 Override","外部包替换的算子和数据加载器都要在各自构造之前确定。"],
+  ["引擎构造函数","选定设备，创建进程组与进程网格","现在可以查到当前进程属于哪个数据并行组，以及它在组内的编号。"],
+  ["Trainer","计算微批分组，构造分词器和加载器","加载器按组内编号分配样本。Trainer 把加载器作为额外状态传给引擎。"],
+  ["引擎 initialize","构造模型、优化器、检查点组件和前反向执行函数","检查点此时能同时访问模型和数据进度。若任务只创建初始检查点，则跳过前反向准备。"],
+  ["Trainer.train","加载断点，再开始训练循环","恢复后的已完成步数决定从哪一步继续，加载器也能恢复到相应位置。"]
+]} caption="两次进入引擎各有原因。先确定进程身份，等数据状态就绪后再把它登记到检查点里。" />
+
+[Trainer 的构造过程](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/trainer.py#L153-L258)说明了这个分工的好处。换一套数据源，通常沿着加载器接口改就够了。要改每个微批怎样做前向和反向，才需要追到[引擎的执行代码](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/training_engine.py#L715-L938)。TorchTitan 的强化学习框架 [TitanRL](/2026/12/29/torchtitan-18-titanrl-controller/) 也可以用自己的方式准备样本，再复用这部分执行逻辑。
+
+## 一次更新需要累积多少组微批
+
+假设使用 8 张卡。流水线并行（PP）把模型沿深度分成两段，张量并行（TP）用两张卡合作计算每段，剩下的 2 路数据并行（DP）各读一份样本。一次微批指一个 DP 进程交给模型的一小批输入。每份有 4096 个 token 位置，一次流水线调度要接收两个这样的微批。
+
+一个数据副本每组会处理 `4096 × 2 = 8192` 个位置。两份不同的数据合起来是 16384。其余几张卡参与计算相同的样本，如果再乘上 TP 和 PP 的卡数，就会把同一份数据重复计入。
+
+<BatchMeter />
+
+默认示例中，目标是每步 32768 个位置，所以累积 `32768 ÷ 16384 = 2` 组。每个进程读两组，每组读两个微批，恰好是开头的四次。把预算切到 24576，余下的 8192 个位置不够再调度一组。框架在构造 `Trainer` 时就会拒绝这组数。
+
+| 计算器中的量 | 源码字段 | 容易漏掉的分支 |
+|---|---|---|
+| 数据并行度 | `dp_mesh.size()` | 取数据并行组的实际大小，关闭时为 1 |
+| 每个微批的容量（图中固定为 4096） | `training.num_tokens_per_microbatch_per_dp_rank` | 这里按位置计数，实际有标签的 token 可能更少 |
+| 每组微批数 | `parallelism.num_pp_microbatches` | 未开流水线时按 1 算 |
+| 每步预算 | `training.num_tokens_per_train_step` | 取负数时自动选一组的全局容量 |
+| 累积组数 | `gradient_accumulation_steps` | 由前四项推导 |
+
+## 为什么要先取完所有微批
+
+假设暂时关闭流水线，只看两个微批。第一个有 3 个有效标签，每个位置的损失都是 2。第二个只有 1 个有效标签，这个位置的损失为 6。两批各自的损失之和都是 6。若先各自求平均，再把两批平均，得到 `(2 + 6) ÷ 2 = 4`。这样第二批那一个位置就占了一半权重。
+
+| 微批 | 损失之和 | 有效标签数 | 对全局均值的贡献 |
+|---|---:|---:|---:|
+| A | 6 | 3 | 6 ÷ 4 = 1.5 |
+| B | 6 | 1 | 6 ÷ 4 = 1.5 |
+| 合计 | 12 | 4 | 3 |
+
+要让每个有效位置权重相同，第一批反向传播前就得知道分母是 4。[Trainer.train_step](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/trainer.py#L357-L422) 在循环里先取齐微批，分别统计参与损失计算的 token 数和混合专家模型（MoE）分配给专家处理的 token 数，再跨 DP 组求和。一个位置即使没有监督标签，也可能参加专家计算，所以这两个数需要分开传。
+
+[交叉熵实现](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/components/loss.py#L385-L415) 用全局有效标签数归一化每份损失。这里再手动除一次累积组数，梯度就会多缩小一遍。多个训练目标还可以各有一个计数，不能直接拿主目标的分母套用到所有项。
+
+## 反向可以发生多次，更新只有一次
+
+<TracePath label="两轮累积共用一次清梯度和一次参数更新" rows={[
+  ["开始一步","forward_backward 接收两组输入","引擎在循环外调用一次 zero_grad。根据配置，一次准备好输入或逐组预处理。"],
+  ["第 1 组","完成前向、损失和反向","梯度留在参数上。开启延迟归约时，暂不完成跨卡梯度同步。"],
+  ["第 2 组","再次前反向，完成最后一组的同步","非流水线路径直接调用 loss.backward。流水线路径把一整组交给调度器。"],
+  ["更新","optim_step → 已完成步数加一","先等必要的检查点暂存完成，再检查梯度和更新参数，随后推进学习率调度器。"]
+]} caption="组数决定梯度累积次数。一次更新只推进一次步数，流水线内部还会把每组拆成多个微批执行。" />
+
+延迟梯度归约由 `defer_fsdp_gradient_reduction` 控制。全分片数据并行（FSDP）在普通非流水线路径下还会收到是否为最后一次反向、是否重新分片等标记。改这个开关时，要一起观察通信次数和峰值显存，省下中间的同步可能需要把更大的梯度留到最后。
+
+## 用四个断点检查一次改动
+
+1. 在 `Trainer.__init__` 记录 DP 组大小、每组微批数和累积组数。先算出这一轮数据迭代器应该被调用几次。
+2. 在 `engine.forward_backward` 入口检查 `microbatch_groups[累积组编号][组内微批编号]` 这两层列表的长度和全局有效标签数。取数次数对、损失却不对时，优先核对标签掩码。
+3. 在 `_forward_backward_body` 检查最后一组的标记。启用流水线时，还要区分一组调度和单个微批的反向。
+4. 在 [optim_step](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/training_engine.py#L983-L1002) 返回后看 `num_completed_steps`。恢复第 100 步的断点时，下一次完成更新应为 101。日志可能异步写出，打印时间不能代替这项检查。
+
+想把这个例子对应到具体卡号，可以从[第 5 篇的进程网格](/2026/12/29/torchtitan-05-mesh-tp-sp/)开始。若每个进程拿到的样本一致，但计算结果仍然不同，先看[第 4 篇的权重分片实验](/2026/12/29/torchtitan-04-module-and-sharding/)。

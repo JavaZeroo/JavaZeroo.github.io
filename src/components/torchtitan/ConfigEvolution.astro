@@ -1,6 +1,6 @@
 ---
 /**
- * 「一步一变」交互演示：一棵 Qwen3 / Llama3 配置树如何经过 Transform（开 CP）与 Override（换 NPU 融合核），
+ * 「一步一变」交互演示：一棵 Muse Glimmer 配置树如何经过 Transform（开 CP）与 Override（换 NPU 融合核），
  * 再统一 build() + 并行切分，最后上卡跑进 train_step()。
  * 拆成左右两张 SVG 面板（.sp-panel）：左栏是纯 Python 配置图纸，右栏是 build() 后的运行时模块，
  * 宽屏并排显示，手机窄屏自动只展示当前步骤为 on 的面板。
@@ -17,6 +17,7 @@ interface Props {
   caption?: string;
 }
 const { step, caption } = Astro.props;
+const arrowId = 'tt-ev-arr-' + (step ?? 'player');
 
 const showRun: Record<string, ElState> = {
   'run-panel': 'on',
@@ -65,13 +66,13 @@ const base: Record<string, ElState> = {
 const steps: Step[] = [
   {
     title: '画施工图纸',
-    caption: '先由 build_model_config() 拼出一棵纯 Python 的 Trainer.Config 树，顺手把每层的分片规则写进配置。此时没建进程组，显存占用 0 MB。',
-    facts: ['显存：0 MB', '状态：纯 Python 对象'],
+    caption: '配方将 build_model_config() 返回的模型配置放入 Trainer.Config。分片规则已经写好，还没有为权重分配显存。',
+    facts: ['权重：尚未分配', '状态：纯 Python 对象'],
     state: {},
   },
   {
     title: 'Transform 开 CP',
-    caption: 'Recipe 调用 apply_transforms，把 decoder 层的单卡注意力替换成 CP 注意力。Transform 只看 model 子树，自动检查冲突并保证校验通过。',
+    caption: '配方调用 apply_transforms，把 decoder 层的单卡注意力替换成 CP 注意力。Transform 只看 model 子树，框架检查冲突，改写后重新校验。',
     facts: ['范围：只改 model', '单卡注意力 → CP 注意力'],
     state: {
       'cfg-attn-orig': 'hide',
@@ -96,8 +97,8 @@ const steps: Step[] = [
   },
   {
     title: '照图 build 并切分',
-    caption: '图纸通过 __post_init__() 校验后，才建进程组、在 meta 设备上 build() 实例化，再由 Module._parallelize() 按图纸里的 ShardingConfig 统一做 TP/FSDP 切分。',
-    facts: ['零 monkey-patch', '自动过分片校验'],
+    caption: '图纸通过 __post_init__() 校验后，才建进程组、在 meta 设备上 build() 实例化，再由 Module._parallelize() 应用模块布局，随后再处理存储分片。',
+    facts: ['零 monkey-patch', '检查分片规则'],
     state: {
       'cfg-panel': 'dim',
       'cfg-attn-orig': 'hide',
@@ -110,7 +111,7 @@ const steps: Step[] = [
   {
     title: '上卡跑 train_step',
     caption: '分配单卡显存并初始化权重后进入训练循环：NpuRMSNorm 直接跑昇腾融合核，CP 注意力跑跨卡通信，下游引擎一行分支都不用加。',
-    facts: ['无 if is_npu 污染', '随上游平滑升级'],
+    facts: ['无 if is_npu 污染', '单独验证新内核'],
     state: {
       'cfg-panel': 'dim',
       'cfg-attn-orig': 'hide',
@@ -183,8 +184,8 @@ const steps: Step[] = [
         </g>
         <g class="ev-box ev-tx" data-el="cfg-attn-cp">
           <rect x="96" y="180" width="340" height="44" rx="7" />
-          <text class="ev-t" x="112" y="200">UlyssesVarlenAttention</text>
-          <text class="ev-s" x="112" y="216">4 卡 CP 分布式注意力 · 继承原配置字段</text>
+          <text class="ev-t" x="105" y="200" style="font-size:11px">UlyssesVarlenInnerAttention.Config</text>
+          <text class="ev-s" x="112" y="216">2 卡 CP 分布式注意力 · 继承原配置字段</text>
         </g>
         <g class="ev-badge ev-b-tx" data-el="badge-tx">
           <rect x="344" y="186" width="84" height="20" rx="10" />
@@ -194,7 +195,7 @@ const steps: Step[] = [
         <!-- MLP -->
         <g class="ev-box ev-orig" data-el="cfg-mlp">
           <rect x="96" y="236" width="340" height="42" rx="7" />
-          <text class="ev-t" x="112" y="255">FeedForward（SwiGLU + Linear）</text>
+          <text class="ev-t" x="112" y="255">FeedForward.Config</text>
           <text class="ev-s" x="112" y="270">未改动，保持原生实现</text>
         </g>
 
@@ -211,21 +212,21 @@ const steps: Step[] = [
     <div class="sp-panel" data-el="run-panel">
       <svg viewBox="0 0 470 368" class="tt-evo">
         <defs>
-          <marker id="tt-ev-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <marker id={arrowId} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
             <path d="M0 0 L10 5 L0 10 z" />
           </marker>
         </defs>
 
-        <text class="ev-ttl" x="18" y="28" data-el="run-title">② 盖好的房子（build() → 并行切分 → 上卡跑）</text>
+        <text class="ev-ttl" x="18" y="28" data-el="run-title">② 运行时模块（构建 → 分片 → 训练）</text>
 
         <!-- Step A: meta build -->
         <g class="ev-box ev-meta" data-el="run-meta">
           <rect x="18" y="46" width="434" height="42" rx="8" />
           <text class="ev-t" x="235" y="65" text-anchor="middle">1. meta 设备 model_config.build()（零显存建空壳）</text>
-          <text class="ev-s" x="235" y="80" text-anchor="middle">直接造出改写后的 NpuRMSNorm 与 UlyssesVarlenInnerAttention</text>
+          <text class="ev-s" x="235" y="80" text-anchor="middle">构造 NpuRMSNorm 与 UlyssesVarlenInnerAttention 实例</text>
         </g>
 
-        <path class="ev-arr" d="M235 88 V 110" marker-end="url(#tt-ev-arr)" data-el="run-arr1" />
+        <path class="ev-arr" d="M235 88 V 110" marker-end={`url(#${arrowId})`} data-el="run-arr1" />
 
         <!-- 运行中的一层模块 -->
         <g class="ev-box ev-ov" data-el="run-norm">
@@ -238,7 +239,7 @@ const steps: Step[] = [
         <g class="ev-box ev-tx" data-el="run-attn">
           <rect x="172" y="114" width="144" height="66" rx="8" />
           <text class="ev-t" x="244" y="140" text-anchor="middle">Ulysses CP Attn</text>
-          <text class="ev-s" x="244" y="159" text-anchor="middle">4 卡序列切分</text>
+          <text class="ev-s" x="244" y="159" text-anchor="middle">2 卡序列切分</text>
           <text class="ev-s" x="244" y="172" text-anchor="middle">all-to-all 通信</text>
         </g>
 
@@ -246,29 +247,29 @@ const steps: Step[] = [
           <rect x="334" y="114" width="118" height="66" rx="8" />
           <text class="ev-t" x="393" y="140" text-anchor="middle">FeedForward</text>
           <text class="ev-s" x="393" y="159" text-anchor="middle">原生实现</text>
-          <text class="ev-s" x="393" y="172" text-anchor="middle">TP / FSDP 切分</text>
+          <text class="ev-s" x="393" y="172" text-anchor="middle">按策略切分</text>
         </g>
 
         <!-- 第 4 步激活的流动箭头 -->
         <g data-el="run-flow">
-          <path class="ev-flow" d="M154 147 H 170" marker-end="url(#tt-ev-arr)" />
-          <path class="ev-flow" d="M316 147 H 332" marker-end="url(#tt-ev-arr)" />
+          <path class="ev-flow" d="M154 147 H 170" marker-end={`url(#${arrowId})`} />
+          <path class="ev-flow" d="M316 147 H 332" marker-end={`url(#${arrowId})`} />
         </g>
 
-        <path class="ev-arr" d="M235 180 V 204" marker-end="url(#tt-ev-arr)" data-el="run-arr2" />
+        <path class="ev-arr" d="M235 180 V 204" marker-end={`url(#${arrowId})`} data-el="run-arr2" />
 
         <!-- Step B: parallelize + to_empty -->
         <g class="ev-box ev-par" data-el="run-par">
           <rect x="18" y="208" width="434" height="58" rx="8" />
           <text class="ev-t" x="235" y="230" text-anchor="middle">2. model.parallelize() + to_empty() + init_weights()</text>
-          <text class="ev-s" x="235" y="249" text-anchor="middle">按图纸的 ShardingConfig 切分 TP/FSDP · 分配单卡显存 · 初始化权重</text>
+          <text class="ev-s" x="235" y="249" text-anchor="middle">先应用模块布局，再处理存储分片 · 分配单卡显存 · 初始化权重</text>
         </g>
 
         <!-- Step C: train_step -->
         <g class="ev-box ev-step" data-el="run-step">
           <rect x="18" y="284" width="434" height="64" rx="8" />
           <text class="ev-t" x="235" y="308" text-anchor="middle">3. trainer.train() → forward_backward() → optim_step()</text>
-          <text class="ev-s" x="235" y="328" text-anchor="middle">上游训练引擎无需一行 if is_npu，直接跑完前反向与权重更新</text>
+          <text class="ev-s" x="235" y="328" text-anchor="middle">检查前向、反向和更新后的参数能否与原实现对齐</text>
         </g>
       </svg>
     </div>

@@ -1,0 +1,100 @@
+---
+title: "两张卡怎么跑四个流水线阶段？TorchTitan 的切层、调度与梯度累积"
+pubDate: 2026-12-29 10:07:00
+description: "从 10 层解码器出发，手算 PP 的切层结果和阶段映射，跟踪一个微批如何进出调度器，再看 FSDP 预取、发送等待与拆分反向的约束。"
+categories: ["📝学习"]
+tags: ["TorchTitan", "训练系统", "流水线并行", "FSDP"]
+series: torchtitan
+part: "模块与并行"
+order: 7
+draft: false
+---
+
+import TitanMap from '../../components/torchtitan/TitanMap.astro';
+import ParallelTrace from '../../components/torchtitan/ParallelTrace.astro';
+
+把两卡流水线的调度方式从 `1F1B` 换成 `Interleaved1F1B`，没碰模型配置，却发现每个进程的 `model_parts` 从一项变成两项。如果保存权重时还只取 `model_parts[0]`，两张卡加在一起也只能保存半条流水线。
+
+<TitanMap current={7} />
+
+## 物理进程数固定，调度方式决定每张卡管几段
+
+在流水线并行（PP）里，一个 stage 是前后相连的一段模型，一个 PP rank 是运行这些阶段的进程。[1F1B 的时序图](/2026/09/05/llm-pipeline-1f1b/)解释了为什么要让多个微批交错执行。这里追到 TorchTitan 的实现，看看一个微批到底经过哪些模块。
+
+假设解码器有 10 个 Transformer 块，输入嵌入层和输出层各按一个块的代价估算。使用下面的配置，保留默认的首尾权重，不指定手工切分点。
+
+```python
+from torchtitan.config.parallelism import ParallelismConfig
+
+parallelism = ParallelismConfig(
+    pipeline_parallel_degree=2,
+    pipeline_parallel_schedule="Interleaved1F1B",
+    num_pp_microbatches=4,
+)
+```
+
+[计算阶段数的代码](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/pipeline_parallel.py#L331-L399) 发现这是允许每个进程承载多个阶段的调度，默认给每个进程两段。总共 4 段，10 个块加上首尾相当于 12 个块，平均每段承担 3 个块的工作。第一段扣掉嵌入层，最后一段扣掉归一化和输出投影，两端就各剩 2 个实际的 Transformer 块。
+
+<ParallelTrace label="交错调度下一个微批从输入到输出的四个流水线阶段" rows={[
+  {action:"阶段 0 · rank 0 收到 token ID", cells:["rank 0 · tok_embeddings\n→ layers.0、1","rank 1 · 等待该微批"]},
+  {action:"阶段 1 · 隐藏状态从 rank 0 发到 rank 1", cells:["rank 0 · 已发送","rank 1 · layers.2、3、4"]},
+  {action:"阶段 2 · 隐藏状态从 rank 1 发回 rank 0", cells:["rank 0 · layers.5、6、7","rank 1 · 已发送"]},
+  {action:"阶段 3 · 隐藏状态再从 rank 0 发到 rank 1", cells:["rank 0 · 已发送","rank 1 · layers.8、9\n→ norm → lm_head"]}
+]} caption="沿箭头读的是单个微批的前向依赖。交错调度还会穿插其他微批的工作，这里没有画时间比例。" />
+
+[自动分配函数](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/pipeline_parallel.py#L555-L666) 会把除不尽的余数从前往后每段多分一个。如果手动把 `pipeline_parallel_layers_per_stage` 设成 4，阶段数就变成 12 除以 4 得到的 3。3 无法均分给两个进程，配置会报错。这个参数先决定阶段总数，实际每段有几个块还得看首尾代价。
+
+分完层还要确定阶段在哪个 rank 上运行。[映射函数](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/pipeline_parallel.py#L730-L768) 支持两种排列。下表都取 PP=2，阶段编号从 0 开始。
+
+| 调度与默认切法 | rank 0 | rank 1 | 哪个进程计算损失 |
+| --- | --- | --- | --- |
+| 1F1B，2 段 | 0 | 1 | rank 1 |
+| Interleaved1F1B，4 段 | 0、2 | 1、3 | rank 1 |
+| ZBVZeroBubble 或 DualPipeV，4 段 | 0、3 | 1、2 | rank 0 |
+
+最后一行按 V 形配对，每个进程必须有两个阶段。**最后一个阶段可能在 rank 0 上**，所以不能用“进程编号最大”来决定是否读标签。
+
+## 切掉前五层后，第六层还得叫 layers.5
+
+[split_module](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/pipeline_parallel.py#L668-L728) 在 meta 模型上做深拷贝，然后只保留属于本阶段的子模块。以阶段 2 为例，它要保留的完整模块路径（FQN）是 `layers.5`、`layers.6`、`layers.7`。其他阶段的顶层模块，例如 `tok_embeddings`，会被设为 `None`。
+
+这里用 `ModuleDict` 存层有实际好处。删掉前五层后，字典里的字符串编号 `"5"` 仍然存在。若用 `ModuleList` 重新收集保留的层，第六层的局部编号就从 0 开始。分布式检查点按参数完整路径定位权重，路径变化后就需要额外映射。
+
+[模型的 pipeline 入口](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/base/model.py#L125-L147) 还允许用 `pipeline_first_stage_module_fqns` 和 `pipeline_last_stage_module_fqns` 指定额外模块的归属。例如视觉编码器要和输入放在一起，就得把它列入首段。显式填写了 `pipeline_parallel_module_fqns_per_model_part` 的配方要自己列全这些模块。
+
+写新模型时，先单独构造中间段，检查 `forward` 和初始化代码在没有嵌入层和输出投影时能否运行。切完以后，[pipeline_llm](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/pipeline_parallel.py#L96-L166) 才逐个调用本地模型段的 `parallelize`，把处理后的模块重新赋给对应的 `PipelineStage`。
+
+## 四个微批组成一次调度，两次调度才更新一次权重
+
+假设[数据并行（DP）](/2026/12/29/torchtitan-05-mesh-tp-sp/)的每个进程每个微批有 1024 个 token，DP 度为 2，PP 度仍为 2，目标是每次权重更新处理 16384 个 token。一次流水线调度在每份数据上执行 4 个微批，全局处理 1024 × 4 × 2 = 8192 个 token。目标除以 8192，得到两次梯度累积迭代。PP 的两个进程在处理同一批数据的不同层，不能再乘一次 2。
+
+<ParallelTrace label="流水线调度内部的微批和外层梯度累积" rows={[
+  {action:"每次调度处理 4 个微批，每份数据各有 4096 个 token", cells:["DP 0 · 微批 0 到 3","DP 1 · 微批 0 到 3"]},
+  {action:"第 1 次 pp_schedule.step 完成", cells:["全局已处理 8192 个 token，保留梯度"]},
+  {action:"取下一组微批，执行第 2 次 pp_schedule.step", cells:["全局累计 16384 个 token"]},
+  {action:"外层调用 optim_step", cells:["更新一次模型参数"]}
+]} caption="num_pp_microbatches 控制每次流水线调度处理多少个微批。gradient_accumulation_steps 控制一次权重更新要运行几组。" />
+
+在 [TrainingEngine 的预处理和执行路径](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/training_engine.py#L815-L902) 中，拥有首段的进程才传入 `arg_mbs`，拥有尾段的进程才传入 `target_mbs`。每个进程都收到模型需要的关键字参数列表，比如各微批的注意力元数据。V 形映射下，同一个进程可以同时拿到输入和标签。
+
+[调用调度器](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/training_engine.py#L937-L981) 时，每个微批的损失函数都能拿到全局有效 token 计数。TorchTitan 创建调度器时设置 `scale_grads=False`，避免让调度器再按微批数缩放一次。对于[全分片数据并行（FSDP）](/2026/12/29/torchtitan-09-fsdp-storage/)，开启延后梯度归约时，只有最后一组传入 `finalize_gradients=True`。其余情况下，每组结束时都可以完成归约。
+
+## 细看显存峰值发生在哪个阶段
+
+交错调度让同一个进程持有多段模型。等待发送完成的激活和刚收齐的参数都占显存，两者的处理办法不同。先在性能时间线上找峰值，再对照[多阶段调度配置](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/PIPELINE_PARALLEL.md)。
+
+| 现象 | 先试哪个参数 | 代价 |
+| --- | --- | --- |
+| 两段完整参数同时驻留，显存不足 | 把 `pp_max_unsharded_active_stages` 从 2 降到 1 | 再用到被释放的参数时，要重新收集 |
+| 有显存余量，但参数收集挤在一起 | 调整 `pp_num_unshard_lookahead_factor` | 移动通信发起时机，过晚会让计算等参数 |
+| 已发出的激活迟迟没释放 | 调小 `pipeline_parallel_max_outstanding_sends` | 发送等待可能提前，减少通信与计算重叠 |
+
+最后一项按待完成的发送动作计数。一个动作可包含多个点对点操作，无法直接换算成显存字节数。第二项也值得算一下。若每张卡只有两段，驻留上限是 2，默认 `auto` 按 `min(pp_rank + 2, 上限)` 得到的都是 2。这是为了让编号较小的进程避免一次发起过多收集操作，后面的进程则可以利用流水线预热时间提前收集。这里 `full` 直接取驻留上限 2，换成它不会扩大预取范围。
+
+还有一类变化只在反向出现。[拆分反向的调度](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/pipeline_parallel.py#L203-L242) 把输入梯度和权重梯度分两次计算。原地累加权重梯度依赖的 `AccumulateGrad` 在这条路径上不会照常执行，可能丢掉先前微批的梯度。框架检测到独立的权重梯度动作后会关闭线性层的 `inplace_wgrad_accum`，让矩阵乘法不再直接向已有权重梯度写入累加结果。比较不同调度的吞吐时，也要检查本地内核有没有随之切换。
+
+## 切层前后怎么验证同一份模型
+
+先用同一个初始检查点和同一批数据，比较 PP=1 和 PP=2 更新一步后的参数。若只有后几层差异大，导出每个模型段的参数完整路径，检查是否有遗漏或重名。若所有梯度都差固定倍数，优先检查微批数量和损失归一化。
+
+这个版本的 [Decoder 配置校验](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/config/validation.py#L186-L236) 还会拒绝把 PP 与输入输出权重共享或多 token 预测层（MTP）组合。遇到这两类错误，先确认模型是否支持计划中的切分方式，改调度参数无法消除架构约束。

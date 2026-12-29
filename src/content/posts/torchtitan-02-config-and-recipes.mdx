@@ -1,0 +1,94 @@
+---
+title: "把训练缩到 20 步，TorchTitan 的配方、命令行和 build 各管哪一段？"
+pubDate: 2026-12-29 10:02:00
+description: "从 Llama 3 的 Python 配方改一个短实验，跟踪 ConfigLoader 的参数解析、配置校验、对象构造和运行时注入，解释为什么改了上下文长度，微批预算却没跟着变。"
+categories: ["📝学习"]
+tags: ["TorchTitan","训练系统","软件设计","Llama 3"]
+series: torchtitan
+part: "配置与扩展"
+order: 2
+draft: false
+---
+
+import TitanMap from '../../components/torchtitan/TitanMap.astro';
+import TracePath from '../../components/torchtitan/TracePath.astro';
+
+第一次跑 Llama 3，你想先跑 20 步，把上下文长度定在 4096，再给这次实验一个单独的输出目录。翻到训练入口，发现命令行有 `--output-dir`，却没有 `--steps`。这三个值为什么要分两处写？
+
+<TitanMap current={2} />
+
+[ConfigLoader](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/config/loader.py) 只接受一小组启动参数。训练要跑几步、模型能看多长的上下文，由一个返回配置对象的 Python 函数决定。上游把这个函数叫作配方（recipe）。先做出一份能检查的配方，再沿源码看它什么时候变成模型。
+
+## 从已有配方派生一次短实验
+
+在已经安装 TorchTitan 及其依赖的源码目录下，新建 `short_run.py`。文件与 `torchtitan_recipes` 目录同级，确保能用模块名 `short_run` 导入它。
+
+```python
+from torchtitan_recipes.models.llama3 import llama3_8b
+
+def smoke():
+    cfg = llama3_8b(seq_len=4096)
+    cfg.training.steps = 20
+    return cfg
+```
+
+先只检查配置，暂时不用启动分布式训练。
+
+```bash
+python -m torchtitan.train --module short_run --config smoke \
+    --output-dir ./outputs/short-4096 --print-config
+```
+
+看输出时找 `steps`、`max_context_length` 和 `dump_folder`。最后一个名字和命令行不同。加载器将 `--output-dir` 写入顶层 `dump_folder`，之后各组件再据此确定自己的输出位置。若模型资源目录缺失，加载器此时只会发出警告。能打印配置还不能证明分词器文件齐全。
+
+如果还想像[第 1 篇](/2026/12/23/torchtitan-01-override-and-transform/)那样用 `--override` 替换归一化组件，要注意下面这条路径止于打印配置。
+
+<TracePath label="一次仅打印配置的调用顺序" rows={[
+  ["找模块","import short_run","--module 接受 Python 模块名，路径写成 short_run.py 会让导入器继续寻找子模块。"],
+  ["调用函数","smoke() → Trainer.Config","--config 选中可调用对象。加载器不传参数，所以必填实参要由配方自己提供。"],
+  ["应用启动参数","dump_folder → ./outputs/short-4096","若传入 --override，此时只记录组件替换函数名及参数。"],
+  ["重新校验","__post_init__() → 打印并退出","此时还没有构造 Trainer，既不会跑 20 步，也不会执行组件替换。"]
+]} caption="这是 --print-config 的完整路径。去掉它并通过分布式启动器运行，加载器才会把配置交回训练入口。" />
+
+## 同一个长度值派生出哪些配置
+
+为什么在调用 `llama3_8b` 时传入长度，却在它返回之后才改步数？打开[上游 8B 配方](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan_recipes/models/llama3.py#L40-L75)，顺着值往下追。
+
+| 本例中的值 | 谁读了它 | 影响 |
+|---|---|---|
+| `seq_len=4096` | `build_model_config` | 构造最大上下文长度为 4096 的模型配置 |
+| `model_config.max_context_length` | `TrainingConfig` 的微批 token 预算 | 每个数据并行（Data Parallel，DP）进程的每个微批容纳 4096 个位置 |
+| 同一份预算 | `c4_document_capacity` | 给数据加载器预留 16 个文档槽位 |
+| `training.steps=20` | 训练循环和依赖总步数的调度器 | 限制这次实验的更新次数，也可能改变学习率曲线 |
+
+[文档槽位估算函数](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan_recipes/data.py#L24-L32) 每 512 个 token 估一个槽位，向上取整，至少留 16 个。4096 除以 512 是 8，所以取 16。换成长上下文，16384 除以 512 就得到 32。槽位表示能记录多少份文档的边界，跟一个微批实际装入的文档数可以不同。
+
+这些赋值只在执行配方时发生一次。假设先用 16384 构造配方，随后把 `model.max_context_length` 单独改成 4096，预算仍然是 16384，槽位仍然是 32。一个微批能装多段上下文，这组数值可能完全合法，却偏离了你打算测量的工作量。**校验能发现不兼容的配置，无法推断你原本想做的实验。**
+
+同一个道理适用于并行度。对比同文件的 `llama3_70b`，它先设好张量并行度，再把这个对象传给模型构造函数。切换并行方式时，先核对哪些模型字段已经由旧设置推导出来，尤其是第 1 篇提到的注意力投影分片规则。
+
+## 为什么 build 还能再传参数
+
+配置里没有数据并行进程的编号。配置函数运行时，同一份代码可能在单机上检查，也可能由多台机器共同启动。等分布式进程组初始化完成后，才能确定当前进程负责读哪一份数据。
+
+<TracePath label="数据加载器的配置与运行时参数何时合并" rows={[
+  ["定义组件","GrainDataLoader.Config","Configurable 在定义子类时，把嵌套 Config 的 _owner 设成对应组件类。"],
+  ["执行配方","dataset 和 max_num_documents","这部分可以随实验保存。此时只指定数据来源和容量。"],
+  ["建立进程组","dp_world_size 和 dp_rank","Trainer 从数据并行进程组取得组大小与组内编号，再创建分词器。"],
+  ["构造对象","cfg.dataloader.build(...)","配置副本和运行时参数一起传给加载器。编号决定它从数据集的哪一部分取样。"]
+]} caption="同一个数据加载器分两步组装。配方决定读什么，运行时再补齐谁来读和用哪个分词器。" />
+
+[Configurable.Config.build](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/config/configurable.py#L148-L194) 通过 `dataclasses.replace(self)` 生成配置副本，随后调用 `_owner(config=副本, **kwargs)`。这是浅拷贝，里面的列表和子配置仍可能共享。做两组独立对照时，可以各调用一次配方，或者显式深拷贝。
+
+这里还有一项检查。若把已经属于配置的 `max_num_documents` 再作为 `build` 的关键字参数传入，框架会拒绝重复赋值。否则同一个值有两处来源，日志里保存的配置就可能跟运行时不同。
+
+## 配置没按预期生效，从哪一层找
+
+| 观察到的现象 | 最小定位动作 |
+|---|---|
+| 能导入模块，加载器却报找不到配置 | 查看 `smoke` 是否真的是模块顶层可调用对象，返回值是否继承 `Configurable.Config` |
+| 传 `--resume-step 10` 就报错 | 8B 基础配方显式设了 `checkpointer=None`。先配置检查点组件，命令行只能选择已有组件的加载步数 |
+| 打印出旧的归一化类 | 区分 `--print-config` 和 `debug.print_config`。后者在 Trainer 完成组件替换并初始化分布式环境后记录配置 |
+| 打印配置通过，多卡运行时报整除错误 | 对照真实数据并行度与微批预算。此时才知道一个全局训练步需要分几组执行 |
+
+还有一个容易误读的参数。`--resume-step -1` 表示让检查点组件选择最近一次可用的断点。要做一轮全新的 20 步实验，给它独立的输出目录，并确认配方有没有指定初始权重来源。下一篇就用实际的卡数和 token 预算[算一次更新要取多少批数据](/2026/12/29/torchtitan-03-training-engine/)。

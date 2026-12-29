@@ -1,59 +1,43 @@
-# TorchTitan 软件设计专栏：写作大纲
+# TorchTitan 软件设计
 
-> 目标读者：参与 `torchtitan-ascend`（或其他硬件后端适配、二次开发）的训练框架工程师。在动手写第一个 PR 之前，先对齐 TorchTitan 的软件分层与扩展哲学，避免把硬件判断、monkey-patch 或过程式补丁直接塞进核心代码。
-> 代码基线：`https://github.com/pytorch/torchtitan` main 分支 commit `fc475e1f87130d592c99ab3d42b7e216748ec310`。
-> 精读笔记：`drafts/torchtitan/refs/`。
+本轮面向训练框架与设备后端开发者，沿 [pytorch/torchtitan 的 55ef5a1 快照](https://github.com/pytorch/torchtitan/tree/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3) 整理六章。25 篇均已写完，原文保留 2026-12-23 的链接。每篇通过 TitanMap 复用目录，序号、标题、站内链接由文章元数据和站点路由生成。
 
-## 0. 专栏定位与篇目规划
+## 文章与配图
 
-本专栏不重复讲解分布式并行的基础算法原理（DP/ZeRO、TP/SP、PP、EP、CP 的数学与通信原理已在「大模型笔记」专栏讲解，文内只链接），专注拆解 **TorchTitan 的软件工程设计**：每层抽象管什么、不该管什么、扩展点开在哪里、违反约束时会踩什么坑。
+| 序号 | 章节 | 正文 | 机制图与演示 |
+|---|---|---|---|
+| 01 | 配置与扩展 | [给 TorchTitan 换一个昇腾算子，什么时候用 Transform，什么时候用 Override？](../../src/content/posts/torchtitan-01-override-and-transform.mdx) | ConfigEvolution、OverrideMechanism、TransformDag |
+| 02 | 配置与扩展 | [把训练缩到 20 步，TorchTitan 的配方、命令行和 build 各管哪一段？](../../src/content/posts/torchtitan-02-config-and-recipes.mdx) | TracePath |
+| 03 | 配置与扩展 | [一次更新要读几个微批？沿 Trainer 和 TrainingEngine 走完一个训练步](../../src/content/posts/torchtitan-03-training-engine.mdx) | BatchMeter、TracePath |
+| 04 | 模块与并行 | [合并两次线性投影，TP 该切哪一维？读懂 TorchTitan 的 Module 和 ShardingConfig](../../src/content/posts/torchtitan-04-module-and-sharding.mdx) | ParallelTrace |
+| 05 | 模块与并行 | [8 张卡为什么只读两份数据？跟着 DeviceMesh 看 DP、TP 和序列并行](../../src/content/posts/torchtitan-05-mesh-tp-sp.mdx) | MeshRanks、ParallelTrace |
+| 06 | 模块与并行 | [长上下文拆给多张卡，注意力怎么读历史？从 AllGatherKV 到 Ulysses](../../src/content/posts/torchtitan-06-context-parallel.mdx) | CausalWork、ParallelTrace |
+| 07 | 模块与并行 | [两张卡怎么跑四个流水线阶段？TorchTitan 的切层、调度与梯度累积](../../src/content/posts/torchtitan-07-pipeline-parallel.mdx) | ParallelTrace |
+| 08 | 模块与并行 | [四个 token 发出八条路由，专家为什么忙闲不均？拆解 TorchTitan 的 MoE 与 EP](../../src/content/posts/torchtitan-08-expert-parallel.mdx) | ParallelTrace |
+| 09 | 显存与性能 | [TorchTitan 的 FSDP2 怎样决定一层权重留多久](../../src/content/posts/torchtitan-09-fsdp-storage.mdx) | PerfBars、PerfLanes |
+| 10 | 显存与性能 | [TorchTitan 里的两套 FlexShard 怎样管理分片和优化器计算](../../src/content/posts/torchtitan-10-flex-shard.mdx) | PerfBars、PerfLanes |
+| 11 | 显存与性能 | [显存在哪一步见顶？从 TorchTitan 的激活重算查到分块损失](../../src/content/posts/torchtitan-11-remat-and-loss.mdx) | PerfBars、PerfLanes |
+| 12 | 显存与性能 | [TorchTitan 开了编译，为什么还要捕获 CUDA 图](../../src/content/posts/torchtitan-12-compile-and-graphs.mdx) | PerfBars、PerfLanes |
+| 13 | 显存与性能 | [TorchTitan 用 MXFP8 和 NVFP4 训练，哪些张量真的变小了](../../src/content/posts/torchtitan-13-low-precision.mdx) | PerfBars、PerfLanes |
+| 14 | 训练与诊断 | [两个文档装进一个微批，TorchTitan 怎样避免把下一篇开头当作标签？](../../src/content/posts/torchtitan-14-grain-packing.mdx) | TracePath |
+| 15 | 训练与诊断 | [前反向都跑完了，为什么第一次 AdamW 更新才爆显存？](../../src/content/posts/torchtitan-15-optimizers.mdx) | PerfBars、TracePath |
+| 16 | 训练与诊断 | [明明存到了第 1200 步，为什么 TorchTitan 从第 1001 步继续？](../../src/content/posts/torchtitan-16-checkpoint.mdx) | TracePath |
+| 17 | 训练与诊断 | [吞吐涨了，训练真的更快了吗？从 TorchTitan 日志追到时间线](../../src/content/posts/torchtitan-17-observability.mdx) | Throughput、TracePath |
+| 18 | TitanRL | [TitanRL 为什么分开训练和采样？从六卡配方看懂异步调度](../../src/content/posts/torchtitan-18-titanrl-controller.mdx) | TitanRLFifo、TitanRLFlow |
+| 19 | TitanRL | [TitanRL 怎样把多轮请求送到 vLLM 和 SGLang](../../src/content/posts/torchtitan-19-titanrl-generation.mdx) | TitanRLFlow、TitanRLRouting |
+| 20 | TitanRL | [从两轮回答算到一次更新，TitanRL 的 GRPO 损失如何对齐](../../src/content/posts/torchtitan-20-titanrl-loss.mdx) | TitanRLClip、TitanRLFlow |
+| 21 | TitanRL | [TitanRL 怎样同步分片权重，怎样验证训练和推理算出同一个概率](../../src/content/posts/torchtitan-21-titanrl-sync.mdx) | TitanRLFlow、TitanRLShards |
+| 22 | 扩展实践 | [给 TorchTitan 接入新模型，从改宽三层前馈网络开始](../../src/content/posts/torchtitan-22-model-integration.mdx) | ParallelTrace |
+| 23 | 扩展实践 | [GraphTrainer 怎样把前向、反向和通信放进同一张图](../../src/content/posts/torchtitan-23-graph-trainer.mdx) | PerfBars、PerfLanes |
+| 24 | 扩展实践 | [图文问答微调怎样接入 TorchTitan？从 SLAKE 配方看 SFT 与 LoRA](../../src/content/posts/torchtitan-24-sft-lora.mdx) | TitanLoraPath、TitanRLFlow |
+| 25 | 扩展实践 | [训练中途掉了一组卡，TorchFT 如何决定这一步算不算完成](../../src/content/posts/torchtitan-25-torchft.mdx) | TitanFTMesh、TitanRLFlow |
 
-| # | 文件 | 标题 | 所属章节 | 对应源码目录 | 主要图 | 状态 |
-|---|---|---|---|---|---|---|
-| 1 | `torchtitan-01-override-and-transform` | 别在模型里写 if is_npu 了：从一个 PR 看懂 TorchTitan 的 Transform 与 Override | 配置与扩展 | `train.py`、`config/{configurable,override}.py`、`config/transform/` | `ConfigEvolution`（5 步交互）、`TransformDag`、`OverrideMechanism` | 已写 |
-| 2 | `torchtitan-02-config-and-recipes` | Python Recipe 与 `Configurable`：为什么删掉通用 CLI 参数 | 配置与扩展 | `config/{configurable,loader,configs,validation}.py`、`torchtitan_recipes/` | `Configurable` 生命周期与校验层次图 | 待写 |
-| 3 | `torchtitan-03-module-and-sharding` | `Module` 协议、`ShardingConfig` 与 `spmd_types`：告别模型专属 `parallelize_fn` | 模块与并行 | `models/base/{module,sharding,model}.py`、`distributed/spmd_types.py` | `Module._parallelize()` 状态分布与边界检查图 | 待写 |
-| 4 | `torchtitan-04-storage-sharding-and-remat` | 存储分片（FSDP / FlexShard）与激活重算（ActivationRemat） | 模块与并行 | `distributed/{fsdp,flex_shard,storage_sharding,activation_remat}` | 参数生命周期与 remat 区域匹配图 | 待写 |
-| 5 | `torchtitan-05-engine-and-checkpoint` | `TrainingEngine` 解耦与 Checkpointer（DCP + `BaseStateDictAdapter`） | 引擎与周边 | `trainer.py`、`training_engine.py`、`components/checkpointer/`、`rl/` | Trainer / Engine / RL 复用边界与权重映射图 | 待写 |
+## 维护索引
 
-## 1. 第 1 篇要点清单（`torchtitan-01-override-and-transform`）
+- [训练主线](refs/training.md)覆盖第 1–3、14–17 篇。早期的 overview 与 override-and-transform 笔记记录旧版本 fc475e1，保留作版本对照。
+- [并行与模型扩展](refs/parallel.md)覆盖第 4–8、22 篇。
+- [性能优化](refs/performance.md)覆盖第 9–13、23 篇。
+- [强化学习、微调与容错](refs/titanrl.md)覆盖第 18–21、24、25 篇。
+- [Carbon 审稿记录](REVIEW.md)列出审阅版本。更换源码基线时同步核对各文中的行号、示例参数和图内约束。
 
-全部对应 `refs/override-and-transform.md`：
-
-1. **开篇动机与总图**：为什么 `torchtitan-ascend` 的 PR 容易「水土不服」——习惯在模型里加 `if is_npu` 或在 `nn.Module` 建好后 monkey-patch，而 TorchTitan 的第一条设计哲学是 **Config-driven build**：结构修改全部落在 `build()` 之前的纯 Python `Configurable.Config` 树上。放 `TorchTitanArchDiagram` 并高亮 `transform` 与 `override`。
-2. **两套机制的全景定位（先分清边界再看细节）**：放 `ConfigPipeline` 图展示从 CLI / Recipe → `apply_transforms` → `ConfigLoader.load` → `Trainer.__init__` / `apply_overrides` → `build()` / `Module._parallelize()` 的完整时间线。用一张对比表讲透 Transform 与 Override 在定位、时机、作用域（`model` vs 整棵 `Trainer.Config`）、激活方式、顺序策略与不变量承诺上的 6 处核心差异。
-3. **Transform 机制怎么工作**：
-   - `ModelConfigTransform` 接口与 `apply_transforms`（深拷贝 + 拓扑排序 + `__post_init__`）vs `transform_model_config_`（原地改写，如 `kimi_k3.py` 在 `Trainer.Config` 构造前调用）。
-   - `convert_config_type` 强制子类继承的设计意图：保护前序 transform 叠加的字段与包装。
-   - `TransformRelations` 的 DAG 拓扑排序与互斥冲突检测（配 `TransformDag` 图展示 `relations.py` 里真实的 5 条先后边与 5 对冲突边），以及外部仓扩展钩子 `contribute_relations` 与单向依赖铁律。
-4. **实战拆解：`ContextParallelTransform` 与 CP 用法**：
-   - 职责切分：`build_model_config` 决定注意力算法与元数据格式，CP Transform 只负责特化为 `CPInnerAttention` 分布式执行。
-   - 逐行拆解 `context_parallel.py` 四个关键设计：类型检查、只遍历 `layers + mtp_layers` 刻意跳过 `vision_encoder`、`convert_config_type` 强校验防止混合模型漏配、MLA 的 `wkv_b.sharding_config` 随 AllGatherKV（`spmd.R`）/ Ulysses（`spmd.S(0)`）自动修正（配 `CpTransformTree` 图）。
-   - 真实 recipe 用法（`muse_glimmer.py` 的 AllGatherKV cp=8 vs Ulysses cp=2 与 `HeadTailCPLoadBalancer`；`kimi_k3.py` 混合 KDA+MLA 与多 transform 组合）与 `validate_context_parallel` 校验闭环。
-   - 提醒一个易踩坑：改并行度时要重新 `build_model_config(..., parallelism=...)`，Transform 从不重算全模型 `sharding_config`。
-5. **Override 机制怎么工作**：
-   - 三类动机（硬件专属算子、跨节点大融合区域、团队低成本实验）与明确非目标（不提供 op-level override API，自定义算子走 `torch.library.custom_op` + fake + autograd + `Module` 包装）。
-   - 核心原则：显式 opt-in（拒绝按硬件自动生效）、按 `module.function` 精确 provenance 激活、`fqns` 实例级选择与节点级冲突检测（同节点 / 祖先-后代冲突报错，互不相交的同类节点可共存）、先收集全部 claims 再一次性替换（顺序无关、不重遍历）。
-   - `derive()` 的版本健壮性（为什么禁止手写逐字段拷贝）、`exact=True` 防误伤子类、per-entry kwargs（Python tuple 与 CLI `--override 'target={"k": v}'`）与 `fqns` 根路径差异（含 RL `trainer.model.*` / `generator.model.*` 双模型陷阱）。
-   - 结合官方样板 `fused_swiglu.py`、`higher_precision_rms_norm.py`、`fused_mla.py` 讲透三个真实落地细节：`local_spmd=True` / `spmd.local_map` 过 SPMD 边界、与 `CPInnerAttention` 组合、Checkpoint 原生布局与 `BaseStateDictAdapter` 边界。
-6. **给 `torchtitan-ascend` 同事的选型清单与 PR 红线**：
-   - 什么时候用 `build_model_config`、什么时候用 `Transform`（以及 NPU CP Attention 如何直接复用 `ContextParallelTransform`）、什么时候用 `@override`。
-   - 四条 PR 反模式红线与对应改法（附极简 Ascend RMSNorm override 与 NPU CP Attention 接入示例骨架）。
-
-## 2. 图清单（组件放在 `src/components/torchtitan/`）
-
-| 组件名 | 表达的机制 | 复用方式 |
-|---|---|---|
-| `TorchTitanArchDiagram.astro` | TorchTitan 软件分层总架构图（Recipe/Config → Transform → Override → `build()`/`_parallelize()` → Engine/Checkpoint），支持 `highlight` 与可点击 `LINKS` | 全专栏每篇开头复用 |
-| `ConfigTreeBridge.astro` | `build()` 前纯 Python `Trainer.Config` 树到 `build()` 后 `nn.Module` 与 `Module._parallelize()` 的映射对照图 | 第 1 篇 |
-| `TrainingLifecycle.astro` | 一次完整训练的 6 阶段端到端流程（`train.py` → `ConfigLoader` → `Trainer.__init__` → `TrainingEngine` → `_initialize_model` → `trainer.train()`），标出 Transform / Override 切入点与生效点 | 第 0 篇 |
-| `TrainerEngineSplit.astro` | `Trainer` 与 `TrainingEngine` 职责拆分、`BaseModel.parallelize()` 严格四步顺序，以及单步 `train_step()` 内的数据流转 | 第 0 篇 |
-| `TransformDag.astro` | `relations.py` 内置的 5 条先后边与 5 对互斥冲突边，展示 `TransformRelations` 如何自动排序与拒错（手绘 SVG） | 第 1 篇 |
-| `CpTransformTree.astro` | `ContextParallelTransform` 遍历多模态/混合注意力配置树：跳过 `vision_encoder`、按表替换 `InnerAttention`、修正 MLA `wkv_b` 分片（手绘 SVG） | 第 1 篇 |
-| `OverrideMechanism.astro` | `apply_overrides()` 四步流水线与节点级冲突检测三场景对照（同类不同节点共存 / 同节点报错 / 祖先-后代报错） | 第 1 篇 |
-
-## 3. 本连载不讲什么
-
-- 不重复推导标准并行算法（ZeRO、Ring Attention、1F1B 气泡公式等），统一链接「大模型笔记」专栏对应篇。
-- 不贴冗长的全文件源码，每处代码摘录聚焦关键骨架，标明具体文件路径与函数名方便读者在本地仓库跳转对照。
-- 不绑定某一个私有硬件 SDK 的内部 API 细节，以 TorchTitan 上游契约与公开扩展面为准。
+本专栏聚焦工程实现。通用算法推导放在大模型笔记。文中手算例子、上游基准与需要在目标集群运行的验证步骤分别说明，避免把假设值当作实测。

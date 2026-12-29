@@ -1,0 +1,33 @@
+---
+/** 两组总负载相同的会话路由。虚线是迁移阈值，A 是上轮接收此会话的一方。 */
+const scenarios = [
+  { loads:[4,3,3,2], label:"A 有 4 个请求，保留原路由" },
+  { loads:[6,2,2,2], label:"A 有 6 个请求，重新选路" },
+];
+---
+<figure class="rl-routing">
+  <div class="rl-choices">
+    {scenarios.map(({loads, label}) => (
+      <svg role="img" aria-label={label} viewBox="0 0 300 175" style="min-width:0">
+        <text x="150" y="20" text-anchor="middle" font-size="14" font-weight="600">{label}</text>
+        {loads.map((load,i) => (
+          <g transform={`translate(0 ${46+30*i})`}>
+            <text x="14" y="5" font-size="14">{"ABCD"[i]}</text>
+            <rect x="34" y="-9" width={load*36} height="18" rx="4" fill={i?'var(--cat-emerald)':'var(--cat-amber)'}/>
+            <text x={39+load*36} y="5" font-size="14">{load}</text>
+          </g>
+        ))}
+        <line x1="196" y1="30" x2="196" y2="148" stroke="var(--text)" stroke-dasharray="4 3" stroke-width="1.6"/>
+        <text x="196" y="164" text-anchor="middle" font-size="13">阈值 4.5</text>
+      </svg>
+    ))}
+  </div>
+  <figcaption>两种情况下，四个候选端的平均在途请求数都是 3。会话原先交给 A，只有 A 的负载超过均值的 1.5 倍才因过载改派。</figcaption>
+</figure>
+<style>
+  .rl-routing { border:1px solid var(--border); border-radius:var(--r); background:var(--surface); padding:.8rem; }
+  .rl-choices { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%, 255px),1fr)); gap:.8rem; }
+  .rl-choices svg { width:100%; font-family:var(--font-sans); }
+  .rl-choices text { fill:var(--text); }
+  .rl-routing figcaption { margin-top:.85rem; color:var(--text-2); text-align:center; font-size:.88rem; }
+</style>

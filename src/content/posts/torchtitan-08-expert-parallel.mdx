@@ -1,0 +1,95 @@
+---
+title: "四个 token 发出八条路由，专家为什么忙闲不均？拆解 TorchTitan 的 MoE 与 EP"
+pubDate: 2026-12-29 10:08:00
+description: "手算一次两卡专家并行的收发矩阵、分组乘法偏移与结果合并，定位主机同步和路由偏斜，比较原生 AllToAll、DeepEP、HybridEP 和 Dist-MoE。"
+categories: ["📝学习"]
+tags: ["TorchTitan", "训练系统", "MoE", "专家并行"]
+series: torchtitan
+part: "模块与并行"
+order: 8
+draft: false
+---
+
+import TitanMap from '../../components/torchtitan/TitanMap.astro';
+import ParallelTrace from '../../components/torchtitan/ParallelTrace.astro';
+
+两张卡各跑两个专家，各读两个 token，每个 token 都选两个专家。输入完全等长，做矩阵乘法时却变成了第一张卡处理 5 行，第二张卡只处理 3 行。多出来的一行从哪来？为什么性能时间线上，真正传输特征向量之前还有一次很小的 all-to-all？
+
+<TitanMap current={8} />
+
+## 专家并行复用已有进程
+
+混合专家模型（MoE）把前馈计算交给多组不同的参数。路由器给每个 token 选出最合适的几组，专家并行（EP）再把不同专家放在不同进程上。沿用[进程网格](/2026/12/29/torchtitan-05-mesh-tp-sp/)的思路，设每张卡一个进程，先算专家部署需要多少张卡。
+
+[ParallelismContext.build_mesh](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/parallelism_context.py#L339-L388) 把稠密层里的 `dp_shard × cp × tp` 个进程重新排列为 `edp_shard × ep`。这里的 `dp_shard`、`cp`、`tp` 分别表示数据并行分片度、上下文并行度和张量并行度（TP）。EP 按专家编号切权重，`edp_shard` 负责同一组专家内部的数据并行分片。例如 `dp_shard=2、cp=2、tp=2` 时，总共 8 个进程。设 EP=4 后，`edp_shard` 就是 2，进程总数仍为 8。
+
+能排出网格还不够。[模型配置校验](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/config/validation.py#L209-L231) 对这里的 MoE 解码器要求 EP 度至少等于 TP 度，专家总数也要能被 EP 度整除。改完 EP 后还要按新并行配置构造模型，确保路由专家的分组线性层已经沿专家维切分。
+
+## 路由器把四行输入展开成八条计算任务
+
+下面缩到两卡手算。设 TP=CP=1，`dp_shard=2`，EP=2。rank 0 有专家 E0 和 E1，rank 1 有 E2 和 E3。输入 token 分别记作 A、B、C、D，暂时没有填充。假设 `top_k=2`，路由结果如下。
+
+| 来源 | token | 选中的专家 | 发往 rank 0 的行数 | 发往 rank 1 的行数 |
+| --- | --- | --- | --- | --- |
+| rank 0 | A | E0、E2 | 1 | 1 |
+| rank 0 | B | E0、E1 | 2 | 0 |
+| rank 1 | C | E0、E3 | 1 | 1 |
+| rank 1 | D | E0、E2 | 1 | 1 |
+
+[TokenChoiceTopKRouter.forward](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/common/moe/moe.py#L270-L380) 在每张卡上接收两行隐藏状态，算出形状为 `[2, 4]` 的分数矩阵。每行取两个专家，得到形状均为 `[2, 2]` 的专家编号和路由权重，另有一张 `[2, 4]` 的布尔表标记选中了谁。
+
+若启用专家偏置，挑选时使用加过偏置的分数。确定编号后，程序回到**原始分数**中取出对应值，再按配置做归一化与缩放。这样可以鼓励路由器多选空闲专家，同时保留原本的打分依据。
+
+## 先交换计数才能给收到的特征分配空间
+
+[AllToAllTokenDispatcher._dispatch](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/common/moe/token_dispatcher.py#L466-L540) 在发送前先按专家排列本地数据。rank 0 发往四个专家的行数是 `[2, 1, 1, 0]`。前两个专家在 rank 0，后两个在 rank 1，按目的地相加就得到 `[2+1, 1+0] = [3, 1]`。同理，rank 1 的发送长度是 `[2, 2]`。把这两行叠成一张收发矩阵，接收端按列读，就知道该为每个来源留多少位置。
+
+| 来源 | 送到 rank 0 | 送到 rank 1 |
+| --- | --- | --- |
+| rank 0 | 3 | 1 |
+| rank 1 | 2 | 2 |
+
+<ParallelTrace label="两卡 all-to-all 的收发长度与专家重排" rows={[
+  {action:"每个来源先统计 E0、E1、E2、E3 分别有几行", cells:["rank 0 · A、B\n[2, 1, 1, 0]","rank 1 · C、D\n[2, 0, 1, 1]"]},
+  {action:"交换计数 · 按来源计算接收长度", cells:["rank 0 收 [3, 2]\n共 5 行","rank 1 收 [1, 2]\n共 3 行"]},
+  {action:"交换特征 · 先列 rank 0 的数据，再列 rank 1 的数据", cells:["A₀ B₀ B₁ │ C₀ D₀","A₂ │ D₂ C₃"]},
+  {action:"在卡内重排，让同一专家的输入相邻", cells:["E0 · A B C D\nE1 · B","E2 · A D\nE3 · C"]}
+]} caption="字母下标是目标专家编号，竖线分隔数据来源。八条路由中有三条跨卡，其余五条留在本卡。同一专家内部的行顺序仅作示意。" />
+
+为何先交换几个很小的整数也会拖慢训练？看 [计数同步函数](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/common/moe/token_dispatcher.py#L274-L333)。本地发送长度可以异步复制到 CPU，远端决定的接收长度要等计数返回，再同步复制到 CPU。原生实现需要这两份长度列表来启动变长 all-to-all。即使数据量很小，主机等待也可能出现在关键路径上。
+
+## 分组矩阵乘法用累计行数定位专家
+
+[RoutedExperts.forward](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/common/moe/moe.py#L130-L214) 从分发器收到排好序的数据、每个本地专家的行数和还原顺序需要的元数据。行数做累加就得到 `offsets_E`，即每组的结束位置，不包含该位置本身。每个专家都要做[门控前馈计算](/2026/12/29/torchtitan-04-module-and-sharding/)。其中 `w13` 合并了门控和特征投影，`w2` 负责投影回输入宽度。
+
+<ParallelTrace label="两卡专家输入、分组乘法边界和结果回传" rows={[
+  {action:"每个专家收到的行数 → 累计行数", cells:["rank 0 · [4, 1] → [4, 5]","rank 1 · [2, 1] → [2, 3]"]},
+  {action:"按左闭右开区间选择对应的 w13 和 w2 权重", cells:["E0 · [0, 4)\nE1 · [4, 5)","E2 · [0, 2)\nE3 · [2, 3)"]},
+  {action:"撤销重排，按原来的收发方向反向交换", cells:["rank 0 找回 A、B\n每个 token 两份结果","rank 1 找回 C、D\n每个 token 两份结果"]},
+  {action:"按 token 的路由权重加权求和", cells:["恢复 A、B 两行","恢复 C、D 两行"]}
+]} caption="同一张卡上的专家使用各自的参数。累计行数告诉分组矩阵乘法，每一组权重应处理输入中的哪几行。" />
+
+原生路径在 [combine](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/common/moe/token_dispatcher.py#L646-L680) 里还原顺序，再把结果发回原进程。假设 A 的两个路由权重是 0.7 和 0.3，两个专家某个输出分量分别为 10 和 20，那么对应的结果就是 0.7 × 10 + 0.3 × 20 = 13。测试新内核时，刻意让两项权重不同，才能发现“找对了 token、弄反了专家顺序”的错误。
+
+开启 TP 后还要看[路由和共享专家的分支](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/common/moe/moe.py#L834-L1010)。有 EP、关闭序列并行时，TP 组原本持有完整的相同输入。为避免重复路由，先沿 token 切开，计算完再给其他位置补零。共享专家处理所有 token。它的输出投影按输入特征切分，每张卡只算出了部分和。普通路径可以先把本地的路由结果和这个部分和相加，再在 TP 组内做一次 all-reduce，让各卡得到完整输出。启用批次不变性模式时，两条分支可分别归约后再相加，以免相加顺序随着 token 所在的进程改变。
+
+## 专家偏置如何缓解负载不均
+
+上例中四个专家分别收到 `[4, 1, 2, 1]` 行，平均为 2。最忙的专家是平均值的 2 倍，最忙的进程却只比平均的 4 行多 25%。只看各卡总数，会低估单个专家的偏斜。
+
+配置普通的 `load_balance_coeff` 后，[优化器更新前的钩子](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/common/moe/moe.py#L1074-L1134) 会汇总计数。按上例，平均数减各专家计数后取符号，得到 `[-1, 1, 0, 1]`。再减掉这四项的均值 0.25，把整体偏置变化控制在零均值。若系数为 0.01，本次偏置增量就是 `[-0.0125, 0.0075, -0.0025, 0.0075]`。更新后清空统计量，下一批 E0 被选中的机会将有所降低。
+
+这里还要区分训练统计和实际工作量。路由器会排除填充位置，重算时也不会重复计数。但[原生分发器仍可能计算填充行](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/tests/unit_tests/cpu/models/common/test_moe.py#L403-L434)。因此判断通信负载时，最好同时记录有效 token 数、实际发送行数和每个专家收到的行数。
+
+## 换通信后端前先确认谁负责专家计算
+
+| 路径 | 替换范围 | 需要额外验证的行为 |
+| --- | --- | --- |
+| 原生 AllToAll | 分发和合并 | 计数同步、重排开销，重算时会不会再通信 |
+| [DeepEP v2](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/common/moe/token_dispatcher.py#L828-L874) | 分发和合并 | 训练使用紧凑布局。支持图捕获的静态展开布局仅用于无梯度推理 |
+| [HybridEP](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/common/moe/token_dispatcher.py#L970-L1016) | 分发和合并 | 非阻塞模式容量系数低于 1 时，超出容量的路由可能丢失，要查溢出标志 |
+| [Dist-MoE](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/common/dist_moe/README.md) | 接管路由后的分发、分组计算、临时存储和合并 | 路由器仍在 TorchTitan。检查 NVIDIA Blackwell（SM100）及以上硬件、独立依赖、BF16（bfloat16）精度参数和运行时容量 |
+
+[TokenDispatcherTransform](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/config/transform/token_dispatcher.py#L20-L71) 能从模型中取得专家数和 top-k，预分配缓冲区的后端还需要 `num_max_tokens_per_rank`。它描述单个进程一次前向送进分发器的 token 上限。上例每个进程送入 2 个 token，展开成 4 条路由，最多收到 5 行，这三个数字有不同含义。Dist-MoE 已经负责整个专家分支，所以[变换规则](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/config/transform/relations.py#L59-L68) 会拒绝同时指定两种替换。
+
+做性能对照时，先固定专家编号和路由权重，分别跑均匀、偏斜、有空专家三组输入。核对输出、输入梯度、路由权重梯度和专家权重梯度，再测通信耗时。最后恢复真实路由，查看最慢进程的收发行数和分组乘法耗时，才能判断新后端解决的是通信等待还是计算不均。

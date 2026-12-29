@@ -1,0 +1,53 @@
+---
+/**
+ * Compare two execution paths in aligned phases. columns names each phase,
+ * lanes gives [path name, ...phase values]. Equal widths imply no timing.
+ * A leading + marks work or data to follow, - marks waiting or missing data.
+ * label and caption identify the comparison and its takeaway.
+ */
+interface Props {
+  label: string;
+  caption: string;
+  columns: string[];
+  lanes: string[][];
+}
+const { label, caption, columns, lanes } = Astro.props;
+if (lanes.some(lane => lane.length !== columns.length + 1)) {
+  throw new Error(`PerfLanes column count mismatch: ${label}`);
+}
+---
+<figure class="perf-lanes" aria-label={label} data-no-zoom>
+  <strong>{label}</strong>
+  <div class="lanes-grid" style={`--lanes:${lanes.length}`}>
+    <div class="lane-direction">顺序 ↓</div>
+    {lanes.map(lane => <div class="lane-title">{lane[0]}</div>)}
+    {columns.map((phase, i) => (
+      <>
+        <div class="lane-phase"><b>{i + 1}</b>{phase}</div>
+        {lanes.map(lane => {
+          const value = lane[i + 1];
+          return <div class:list={['lane-cell', {'lane-key': value.startsWith('+'), 'lane-idle': value.startsWith('-')}]}>{value.replace(/^[+-]/, '')}</div>;
+        })}
+      </>
+    ))}
+  </div>
+  <figcaption>{caption}</figcaption>
+</figure>
+<style>
+  .perf-lanes { margin: 1.7rem 0; font-size: .94rem; line-height: 1.55; color: var(--text); }
+  .lanes-grid { margin: .8rem 0; display: grid; grid-template-columns: minmax(0,.8fr) repeat(var(--lanes),minmax(0,1fr)); gap: 5px; }
+  .lanes-grid > div { display:flex; align-items:center; justify-content:center; text-align:center; padding:.5rem .35rem; border-radius:7px; overflow-wrap:anywhere; }
+  .lane-direction, .lane-phase { color:var(--text-2); font-size:.9em; }
+  .lanes-grid .lane-phase { justify-content:flex-start; gap:.4rem; }
+  .lane-phase b { color:var(--accent); font-size:.86em; font-variant-numeric:tabular-nums; }
+  .lane-title { background:var(--surface-2); font-weight:650; }
+  .lane-cell { background:var(--surface); border:1px solid var(--border-2); }
+  .lane-key { background:color-mix(in srgb,var(--cat-emerald) 12%,transparent); border-color:var(--cat-emerald); font-weight:600; }
+  .lane-idle { border-style:dashed; color:var(--text-2); }
+  .perf-lanes figcaption { font-size:.89rem; color:var(--text-2); }
+  @media(max-width:530px) {
+    .lanes-grid { gap:3px; font-size:.83rem; }
+    .lanes-grid > div { padding:.42rem .2rem; }
+    .lanes-grid .lane-phase { flex-direction:column; justify-content:center; gap:0; }
+  }
+</style>

@@ -1,0 +1,106 @@
+---
+title: "8 张卡为什么只读两份数据？跟着 DeviceMesh 看 DP、TP 和序列并行"
+pubDate: 2026-12-29 10:05:00
+description: "动手在 8 卡网格里切换通信组，计算每步 token 数，追踪前馈网络中 all-gather 与 reduce-scatter 的位置，区分序列并行开关对前向和反向的影响。"
+categories: ["📝学习"]
+tags: ["TorchTitan", "训练系统", "数据并行", "张量并行", "序列并行"]
+series: torchtitan
+part: "模块与并行"
+order: 5
+draft: false
+---
+
+import TitanMap from '../../components/torchtitan/TitanMap.astro';
+import ParallelTrace from '../../components/torchtitan/ParallelTrace.astro';
+import MeshRanks from '../../components/torchtitan/MeshRanks.astro';
+
+8 个训练进程都在取数据，日志里却只出现了两个不同的 `dp_rank`。更奇怪的是，汇总 loss 时每组又有 4 个进程。要判断数据有没有读重，先看 TorchTitan 把这 8 个进程分成了哪些组。
+
+<TitanMap current={5} />
+
+## 先算清一次更新用了多少数据
+
+假设一张卡跑一个进程。沿用[并行总览](/2026/09/05/llm-parallel-overview/)里的记号，DP 负责不同数据，CP 分摊同一段上下文，TP 拆分同一层的计算，PP 把不同层分给不同流水线阶段。用下面这组 [ParallelismConfig 字段](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/config/parallelism.py#L20-L63) 做算例，先不启用流水线。
+
+```python
+from torchtitan.config.parallelism import ParallelismConfig
+
+parallelism = ParallelismConfig(
+    data_parallel_replicate_degree=1,
+    data_parallel_shard_degree=-1,
+    context_parallel_degree=2,
+    tensor_parallel_degree=2,
+    enable_sequence_parallel=True,
+    pipeline_parallel_degree=1,
+)
+```
+
+这里只配置进程网格。真的启动 CP，还要为模型选择[支持 CP 的注意力实现](/2026/12/29/torchtitan-06-context-parallel/)。
+
+[ParallelismContext._validate](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/parallelism_context.py#L207-L261) 用下面的等式校验总进程数。
+
+```text
+WORLD_SIZE = PP × DP_replicate × DP_shard × CP × TP
+         8 =  1 ×      1       ×    ?     ×  2 ×  2
+```
+
+配置里的 `data_parallel_replicate_degree` 和 `data_parallel_shard_degree` 在运行时分别记为 `dp_replicate` 和 `dp_shard`。设置 `dp_shard=-1` 让框架从总数反推，得到 2。数据加载器使用逻辑 DP，大小为 `dp_replicate × dp_shard = 2`。每份数据都由两卡 CP 和两卡 TP 合作处理，一共占用四张卡。如果改成 10 张卡，整除后得到的分片数仍是 2，但乘回去对不上 10，校验就会失败。
+
+再看 [Trainer 初始化](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/trainer.py#L173-L237)。假设 `num_tokens_per_microbatch_per_dp_rank` 为 4096，单次梯度累积迭代的全局预算是 4096 × 2 = 8192 个 token。若 `num_tokens_per_train_step` 设为 32768，就要累积 4 次才更新权重。这里算的是配置预算，真正参与 loss 的 token 还要扣掉被标签掩码忽略的位置。
+
+## 同一批进程在不同网格里有不同邻居
+
+[build_mesh](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/parallelism_context.py#L339-L432) 把连续编号的进程重排成多维网格。这个例子里，去掉大小为 1 的轴后，前向网格按 `[DP, CP, TP]` 排列。TP 坐标变化最快，所以全局编号为 `4 × dp + 2 × cp + tp`，这里的小写字母都代表从 0 开始的坐标。
+
+<MeshRanks />
+
+以 rank 0 为例，固定另外两个坐标就能找出每条轴上的同伴。
+
+| 用途 | 成员的全局编号 | 为什么一起工作 |
+| --- | --- | --- |
+| TP | 0、1 | 同一份数据的同一段上下文，两张卡分别计算不同的投影特征 |
+| CP | 0、2 | 相同的 TP 坐标，两张卡交换不同位置的注意力信息 |
+| DP | 0、4 | 处理不同数据，数据加载器分别收到局部编号 0 和 1 |
+| loss | 0、2、4、6 | 同时覆盖 DP 和 CP 上的所有位置，避开 TP 上的重复统计 |
+
+因此 `dp_rank` 在多个进程里重复是预期行为。[Trainer 汇总指标](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/trainer.py#L435-L480)时还区分了平均值和最大值。算全局平均损失时，在 loss 组内加总已经按全局有效 token 数归一化的局部损失。算各份数据的最大平均损失时，要先把同一份数据的 CP 片段相加，换算成该份数据的平均值，再跨 DP 取最大值。直接拿八张卡各自的损失取最大值，会把较难的局部片段误当成整份数据。
+
+参数存储又有自己的网格。`dp_replicate` 和 `dp_shard` 在这里重新分开，以便指定哪些卡保存副本、哪些卡分摊参数。开启 CP 的 [FSDP2（全分片数据并行）](/2026/12/29/torchtitan-09-fsdp-storage/) 路径还会把 `dp_shard` 与 CP 合成存储分片组。即使组员恰好和 loss 组一样，它们承担的工作也不同。把复制度从 1 改成 2，分片度相应降为 1，数据份数仍是 2，存储分片组却变小了。
+
+## 序列并行在 TP 组内分摊残差张量
+
+回到[两组投影的例子](/2026/12/29/torchtitan-04-module-and-sharding/)。为方便画图，只观察 rank 0 和 1，用 8 个 token 代替它们共同负责的那段上下文。输入宽度为 4，前馈网络中间宽度为 6。SwiGLU 把两组宽度为 6 的投影叠成 `w13`，两张卡各算两组、每组 3 列。门控相乘后剩下 3 列，再用 `w2` 投影回输入宽度。
+
+[ParallelismContext.sp_enabled](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/parallelism_context.py#L761-L769) 要求 TP 大于 1 且打开 `enable_sequence_parallel`。序列并行（SP）沿用 TP 组，在残差连接和归一化等位置，把 token 也分给组内各卡。下面按前向顺序看一次前馈网络。
+
+<ParallelTrace label="开启 SP 时前馈网络的两卡形状和集合通信" rows={[
+  {action:"进入前馈网络 · 残差按 token 分片", cells:["rank 0 · token 0 到 3\n[4, 4]","rank 1 · token 4 到 7\n[4, 4]"]},
+  {action:"w13 入口 · all-gather 收齐 token", cells:["rank 0 · [8, 4]","rank 1 · [8, 4]"]},
+  {action:"各算两组投影并完成门控", cells:["特征 0 到 2\n[8, 2, 3] → [8, 3]","特征 3 到 5\n[8, 2, 3] → [8, 3]"]},
+  {action:"w2 计算每个 token 的局部贡献", cells:["部分和 A · [8, 4]","部分和 B · [8, 4]"]},
+  {action:"reduce-scatter 先求 A + B，再按 token 分片", cells:["rank 0 · 前 4 行\n[4, 4]","rank 1 · 后 4 行\n[4, 4]"]}
+]} caption="SP 让层与层之间每张卡只保留一半残差。中间的两次矩阵乘法依然要处理全部 8 个 token。" />
+
+第一处通信在 [ColumnParallelLinear.forward](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/common/linear/linear.py#L282-L327)。`maybe_gather_tp_input` 把沿第 0 维切开的输入收齐，每张卡才有足够的数据计算自己那一半输出特征。随后两组投影在本地完成逐元素运算，配对的特征无需相互传输。
+
+第二处在 [RowParallelLinear.forward](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/common/linear/linear.py#L330-L395)。此时 `w2` 沿输入特征切分，两张卡分别算出矩阵乘积的一部分。即使两个输出形状都是 `[8, 4]`，每个元素也还差另一张卡的贡献。单程序多数据（SPMD）的类型标记里用 `P`（Partial） 表示这种待归约的部分和。若这一层有偏置，还要让归约后的结果只加一次偏置。
+
+## 关闭 SP 后，有一处通信移到了反向
+
+关闭 SP 时，两卡从一开始就持有完整残差。看 [residual_activation_placement](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/common/decoder_sharding.py#L229-L236)，此时 TP 轴上标记为 `I`（Invariant）。进入列并行投影前，代码仍把它转成 `R`（Replicate）。这两种类型在这里有相同的前向数值，却约定了不同的梯度处理方式。表里的 `S(0)` 表示沿第 0 维分片（Shard），这里切的是 token。
+
+| 操作 | SP 开启 | SP 关闭 |
+| --- | --- | --- |
+| 列并行入口，前向 | `S(0) → R`，all-gather | `I → R`，无需移动数据 |
+| 行并行出口，前向 | `P → S(0)`，reduce-scatter | `P → I`，all-reduce 后两边都拿到完整结果 |
+| 列并行入口，反向 | reduce-scatter，合并两份输入梯度后各拿一半 token | all-reduce，双方得到完整输入梯度 |
+
+为什么不能删掉那个前向看似多余的转换？假设对某个输入元素，rank 0 计算出的梯度贡献是 2，rank 1 的贡献是 3。两边都要得到 5，才能继续沿相同的完整残差反传。自定义融合内核即使把前向完全算对，也可能在这一步丢掉一半来源的梯度。
+
+## 新后端先验证组员，再验证梯度
+
+1. 在配方中设置 `parallelism.save_parallelism_folder = "mesh"`。[框架会按 rank 写出 JSON](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/parallelism_context.py#L171-L202)。核对 `degrees`、`meshes.spmd_dense_for_fwdbwd` 和 `meshes.loss`。进程编号相邻并不能证明它们在同一台机器上，跨机通信慢时还要对照 `host` 和 `local_rank`。
+2. 保持同一份输入和权重，分别运行 TP=1、TP=2 关闭 SP、TP=2 开启 SP 三组实验。改变 TP 时固定有效数据和每步 token 预算，避免自动推算出的 DP 度改变训练样本。
+3. 参考[上游前馈网络数值测试](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/tests/unit_tests/gpu/models/common/test_tensor_parallel_feed_forward.py#L34-L121)逐项比较。开启 SP 时，输出和输入梯度都按 token 切参考值。两种模式下，`w13` 的权重为 `[2, 6, 4]`，投影维占了第 0 维，输出特征沿第 1 维切分。`w2` 的权重为 `[4, 6]`，输入特征也沿第 1 维切分。因此两组权重梯度都要沿第 1 维切参考值。
+
+SP 在前馈网络入口会收齐 TP 组的 token。接下来[看 CP 怎样处理更长的上下文](/2026/12/29/torchtitan-06-context-parallel/)，尤其是注意力需要访问其他卡上的历史 token 时，哪些数据必须跨卡移动。

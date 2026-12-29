@@ -1,0 +1,123 @@
+---
+title: "给 TorchTitan 接入新模型，从改宽三层前馈网络开始"
+pubDate: 2026-12-29 10:22:00
+description: "在 Llama 3 调试模型上做一个逐层变宽的变体，手算参数增量，核对 BaseModel、Decoder、分片和权重转换接口，再判断何时值得尝试实验性的 Transformers 后端。"
+categories: ["📝学习"]
+tags: ["TorchTitan", "训练系统", "模型架构", "Transformers"]
+series: torchtitan
+part: "扩展实践"
+order: 22
+draft: false
+---
+
+import TitanMap from '../../components/torchtitan/TitanMap.astro';
+import ParallelTrace from '../../components/torchtitan/ParallelTrace.astro';
+
+团队打算验证一个模型变体。解码器有六层，保留前三层，后三层的前馈网络各加宽 256。这样的改动需要重写模型类吗？如果下一个实验又要改变残差连接，哪些地方才真正需要新代码？
+
+<TitanMap current={22} />
+
+## 从原生 Llama 3 中找出最小改动范围
+
+上游把[模型结构](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/llama3/model.py#L24-L96)、[不同规模的参数配置](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/llama3/flavors.py#L70-L169)和[训练配方](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan_recipes/tests/models/llama3.py#L58-L110)放在三个文件里。先确认哪一层能完整表达实验。
+
+<ParallelTrace label="从训练配方追到每一层的两组投影配置" rows={[
+  {action:"训练配方 llama3_debugmodel", cells:["Trainer.Config · 数据、优化器、并行方式、模型"]},
+  {action:"模型规格 debugmodel", cells:["Llama3Model.Config · 6 个块，残差宽度 256"]},
+  {action:"逐层配置 feed_forward", cells:["第 0 到 2 层\n中间宽度 768","第 3 到 5 层\n中间宽度 1024"]},
+  {action:"保持每层输入和输出宽度一致", cells:["256 → 768 → 256","256 → 1024 → 256"]}
+]} caption="变宽的是每层内部的特征。所有层之间仍然传递 256 维的隐藏状态，因此可以复用原有层间连接。" />
+
+图里的 768 来自 [compute_ffn_hidden_dim](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/common/feed_forward.py#L23-L36)。先把 4 × 256 乘以 2/3，取整数部分得到 682，再向上取到 256 的整数倍，得到 768。加宽后的 1024 是本次实验设定。
+
+每层的前馈网络（FFN）有两个相互依赖的配置。结合[第 4 篇的堆叠投影](/2026/12/29/torchtitan-04-module-and-sharding/)，`w13` 把门控和特征两组投影存成 `[2, F, 256]`，`w2` 再用 `[256, F]` 的权重投影回来。在 [Linear.Config](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/common/linear/linear.py#L66-L104) 里，`w13.out_features` 表示**单组**的中间宽度 F。投影数量另由 `num_linears=2` 指定。只改 `w13` 会让 `w2` 收到宽度不匹配的输入。
+
+## 写出一个能从命令行加载的配方
+
+下面是基于上游测试配方的教学示例。在已经安装对应版本 TorchTitan 训练依赖的源码目录中，把这段代码存成 `wide_recipe.py`。这里复用上游的小词表、测试数据和训练参数，方便单独观察结构变化。
+
+```python
+from dataclasses import replace
+
+from torchtitan.models.common.feed_forward import DenseFeedForward
+from torchtitan_recipes.tests.models.llama3 import llama3_debugmodel
+
+
+def wide_debug():
+    cfg = llama3_debugmodel(seq_len=512)
+    layers = list(cfg.model.layers)
+    assert len(layers) == 6
+    for i in range(3, 6):
+        old = layers[i].feed_forward
+        assert isinstance(old, DenseFeedForward.Config)
+        assert old.w13.out_features == old.w2.in_features == 768
+        wider = replace(
+            old,
+            w13=replace(old.w13, out_features=1024),
+            w2=replace(old.w2, in_features=1024),
+        )
+        layers[i] = replace(layers[i], feed_forward=wider)
+    model = replace(cfg.model, layers=layers)
+    return replace(cfg, model=model)
+```
+
+`replace` 每次只替换指定的字段。这样能保留原先的列并行、行并行配置，以及根据层号设置的初始化方法。这个例子还保留了原有投影数量，权重仍沿相同维度切分。若改动涉及注意力头数、专家数量或并行度，需要重新检查对应的分片规则。
+
+用[配置加载器](/2026/12/29/torchtitan-02-config-and-recipes/)先看最终配置，再用一张满足上游环境要求的 GPU 做短跑。第二条命令会真正开始训练。
+
+```bash
+python -m torchtitan.train --module wide_recipe --config wide_debug --print-config
+NGPU=1 MODULE=wide_recipe CONFIG=wide_debug ./run_train.sh
+```
+
+先检查前三层和后三层的 `out_features`、`in_features`。再把训练日志里的总参数量和原始 `llama3_debugmodel(seq_len=512)` 对比。默认这三组投影都没有偏置，新增参数可以独立算出来。
+
+| 每个加宽的块 | 形状变化 | 增加的参数 |
+| --- | --- | --- |
+| `w13` | `[2, 768, 256]` 到 `[2, 1024, 256]` | 2 × 256 × 256 = 131072 |
+| `w2` | `[256, 768]` 到 `[256, 1024]` | 256 × 256 = 65536 |
+| 两者合计 | 每层多 256 个中间特征 | 196608 |
+
+三层合计增加 **589824 个参数**。这只是按配置算出的预期差值。若实际多了 1179648 个，先检查是不是把六层全改宽了。若总数正确，仍要逐层核对形状，因为改错层号也会得到同一个总数。
+
+## 从增加新算子到实现新模型，需要补哪些接口
+
+接着做第二个实验。假设我们要改残差相加的位置，输入输出维度保持不变。此时把注意力、归一化和前馈层重新排序的代码应该写在块的 `forward` 中。可以参考 [Llama3TransformerBlock](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/llama3/model.py#L24-L67) 定义新的块和嵌套的 `Config`，让逐层配置列表引用这个新类型。
+
+[Decoder.forward_embeddings](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/common/decoder.py#L405-L443) 会按层取出对应的注意力元数据，传入位置、填充掩码和辅助损失分母。即使新块暂时用不到其中几项，函数签名也要能接收它们。若新增可训练的缩放参数，还要声明初始化方法和分片布局，并检查原有激活重算区域能否覆盖新的计算顺序。
+
+如果连输入格式和训练目标都变了，再看 [BaseModel](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/base/model.py#L33-L191) 的接口。下面按引擎真正需要的信息逐项核对。
+
+| 引擎需要什么 | 自定义模型提供什么 | 继承 Decoder 时能复用什么 |
+| --- | --- | --- |
+| 能构造出模型的配置 | 嵌套 `Config` 提供 `max_context_length` 等字段，构造函数接收 `config` | 嵌入层、块列表、归一化和输出投影的构造 |
+| 总参数与实际激活参数 | 配置类的 `get_parameter_counts` | 共享权重去重、路由专家按激活比例计数 |
+| 每个微批的浮点运算量 | `build_flops_estimator` 返回接收原始微批的估算函数 | 利用位置和填充掩码统计有效 token 及注意力成本 |
+| 初始化与分片 | 按 Module 协议初始化状态，实现抽象方法 `_apply_fsdp` | 将解码器存储策略交给 `storage_sharding.apply_to_decoder` |
+| 前向与损失各自的输入 | 实现 `preprocess_inputs` 和 `forward` | 构造注意力元数据、切分上下文并标注分片类型 |
+
+<ParallelTrace label="预处理结果分成模型和损失两条输入路径" rows={[
+  {action:"标准训练引擎把原始微批交给 preprocess_inputs", cells:["输入、标签、位置、掩码、额外损失参数"]},
+  {action:"返回四项，分别交给两个调用方", cells:["模型收到\ninputs 和 model_kwargs","损失函数收到\nlabels 和 loss_kwargs"]},
+  {action:"先计算左侧模型预测 pred，再把它传给右侧损失函数", cells:["pred = model(inputs, **model_kwargs)","loss_fn(pred, labels, **loss_kwargs)"]}
+]} caption="实际返回顺序为 inputs、labels、model_kwargs、loss_kwargs。图中按调用方分组，损失函数需要的全局有效 token 数由引擎补入。" />
+
+[Decoder 的默认实现](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/common/decoder.py#L173-L251) 能处理常规解码器。若引入了新的注意力模式，还要提供对应的运算量估算。否则训练可以正常更新，日志里的模型浮点运算利用率（MFU）却可能失真。
+
+## 复用 Transformers 模型前，先确认哪些语义会变
+
+如果已有 Hugging Face（HF）的 Transformers 实现，可以先查 [transformers_modeling_backend 的兼容范围](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/experiments/transformers_modeling_backend/README.md)。这个实验后端把 HF 模型接到 TorchTitan 的引擎上。上游说明中的部分并行组合只验证了小规模训练的前两步，长期收敛还要单独确认。
+
+[HFTransformerModel](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/experiments/transformers_modeling_backend/model.py#L197-L241) 自己指定并行化和流水线函数。[并行化代码](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/experiments/transformers_modeling_backend/parallelize.py#L106-L202) 会把 HF 子模块转换为 TorchTitan 的 Module，补上布局声明，并为支持的混合专家模型替换专家计算。以下三项会直接改变实验设计。
+
+- **权重共享。** 如果嵌入层和输出层还持有同一参数，这条路径会为输出层复制出独立参数，使两者可以分别分片。之后两份权重可能各自更新。对照实验要先统一权重共享策略。
+- **存储分片。** 这个版本的 HF 实验后端使用 [FSDP2（第二代全分片数据并行）](/2026/12/29/torchtitan-09-fsdp-storage/)，不能直接切到 [FlexShard](/2026/12/29/torchtitan-10-flex-shard/) 做对照。
+- **模型配置。** 标准 Llama 配置若只有一项统一的中间宽度，就无法描述本文的两种宽度。即使每个参数名都能转换，接收方也必须能按层创建目标形状。
+
+原生实现也有转换成本。例如 [Llama3StateDictAdapter](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/llama3/state_dict_adapter.py#L71-L154) 在导出时拆开合并投影，并按注意力头重排 query（Q）和 key（K）的投影权重以适配旋转位置编码。参数名相同、张量形状相同，仍可能因为头内顺序错误而改变数值。
+
+## 把新模型和基线放到同一套测试里
+
+先把示例中的 1024 改回 768，在相同初始权重和相同微批上核对前向输出、梯度和一步更新。此时模型应该与原版一致。再恢复 1024，用这份加宽模型的单卡结果作为多卡参考，避免拿两种不同结构的损失直接判断并行实现对错。
+
+最后用相同配置保存并恢复一次检查点，比较恢复前后的下一步结果。上面的调试配方默认 `checkpointer=None`，做这一步时要显式配置检查点。若还要交付 HF 权重，再追加一次格式往返测试，并在目标实现里真正加载权重、比较固定输入的输出。这样能分清错误究竟发生在模型构造、分布式训练，还是跨框架转换。

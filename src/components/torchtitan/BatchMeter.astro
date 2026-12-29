@@ -1,0 +1,46 @@
+---
+/** 梯度累积计算器。以 4096 个位置为一个微批，比较分组与整除条件。 */
+---
+<figure class="batch-meter" aria-label="调整数据并行度和流水线微批数，查看每次更新需要几轮梯度累积">
+ <div class="choices">
+  <label>数据并行度 <select><option>1</option><option selected>2</option><option>4</option></select></label>
+  <label>每组微批数 <select><option>1</option><option selected>2</option><option>4</option></select></label>
+  <label>每步预算 <select><option>24576</option><option selected>32768</option><option>65536</option></select></label>
+ </div>
+ <div class="blocks" aria-hidden="true"></div>
+ <output aria-live="polite"></output>
+ <figcaption>一个小格代表 4096 个 token 位置。相邻同组的小格一起完成一轮梯度累积，虚线标出凑不满的一组。每组一个微批也可表示关闭流水线。</figcaption>
+</figure>
+<script>
+ for(const meter of document.querySelectorAll<HTMLElement>('.batch-meter')){
+  const controls=meter.querySelectorAll('select');
+  const blocks=meter.querySelector<HTMLElement>('.blocks')!;
+  const summary=meter.querySelector('output')!;
+  function draw(){
+   const [dp,m,total]=Array.from(controls,s=>Number(s.value));
+   const unit=dp*m, count=total/4096;
+   blocks.replaceChildren();
+   for(let i=0;i<count;i+=unit){
+    const group=document.createElement('div');
+    if(i+unit>count)group.className='partial';
+    for(let j=0;j<Math.min(unit,count-i);j++)group.append(document.createElement('i'));
+    blocks.append(group);
+   }
+   summary.textContent='每组 '+dp+' × '+m+' × 4096 = '+unit*4096+' 个位置。'+
+    (count%unit?'剩下 '+(count%unit)*4096+' 个位置，不够一组。Trainer 会拒绝这份配置。':'每步累积 '+count/unit+' 组，每个数据并行进程取 '+count/dp+' 个微批。');
+  }
+  meter.addEventListener('change',draw);
+  draw();
+ }
+</script>
+<style>
+.batch-meter{padding:1.1rem;border-radius:12px;border:1px solid var(--border-2);font-size:.92rem}
+.choices,.blocks{display:flex;gap:.8rem;flex-wrap:wrap}
+.choices label{white-space:nowrap}
+.choices select{font:inherit;color:var(--text);border:1px solid var(--border-2);background:var(--bg);border-radius:6px;padding:.15rem}
+.blocks{margin:1rem 0}
+.blocks :global(div){padding:5px;display:flex;background:var(--surface-2);border:1px solid var(--border-2);border-radius:.5rem;gap:4px;flex-wrap:wrap}
+.blocks :global(div.partial){border:2px dashed var(--text)}
+.blocks :global(i){display:block;width:1.2rem;height:2rem;border-radius:4px;background:var(--cat-emerald)}
+.blocks :global(.partial i){background:var(--accent)}
+</style>

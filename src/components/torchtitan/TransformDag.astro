@@ -78,8 +78,8 @@
     <!-- 5. Quant -> LoRA（绕过 LMHead 上沿） -->
     <path class="e-prec" d="M252 195 H 316 V 162 H 592 V 142 H 666" marker-end="url(#tt-dag-arrow)" />
 
-    <text class="e-lbl" x="454" y="51" text-anchor="middle">必须先于 LoRA：LoRA 会生成动态冻结子类，会破坏 convert_config_type 继承链</text>
-    <text class="e-lbl" x="300" y="203" text-anchor="middle">先量化再检</text>
+    <text class="e-lbl" x="440" y="34" text-anchor="middle">先替换注意力，再由 LoRA 冻结未微调的层</text>
+    <text class="e-lbl" x="284" y="184" text-anchor="middle">量化优先</text>
 
     <!-- 5 对互斥冲突 (_BUILTIN_CONFLICTS) -->
     <!-- 1. DistMoE ⊥ TokenDispatcher -->
@@ -106,8 +106,7 @@
     <text class="e-conf-lbl" x="832" y="69" text-anchor="middle">禁止重复施加 LoRA</text>
 
     <!-- 外部扩展虚线指示：单向向内置图注入前后/冲突边 -->
-    <path class="e-ext" d="M771 294 V 171" marker-end="url(#tt-dag-arrow)" />
-    <text class="e-lbl" x="780" y="236">单向注册顺序/冲突</text>
+    <text class="e-lbl" x="771" y="282" text-anchor="middle">扩展接口（独立于上图的依赖关系）</text>
 
     <!-- 图例 -->
     <line class="e-prec" x1="34" y1="376" x2="72" y2="376" marker-end="url(#tt-dag-arrow)" />
@@ -119,7 +118,7 @@
     <text class="lg-txt" x="414" y="380">互斥冲突（add_conflict，执行前直接拒绝）</text>
   </svg>
   <figcaption>
-    <code>torchtitan/config/transform/relations.py</code> 中的全部内置顺序与冲突规则。应用前先检查冲突再稳定拓扑排序；外部仓的 Transform 只需重写 <code>contribute_relations()</code> 即可接入同一张图，无需被核心包反向 import。
+    <code>torchtitan/config/transform/relations.py</code> 中的全部内置顺序与冲突规则。先检查冲突，再根据依赖关系排序。外部包的 Transform 重写 <code>contribute_relations()</code> 即可声明顺序和冲突，核心包无需导入外部包。
   </figcaption>
 </figure>
 

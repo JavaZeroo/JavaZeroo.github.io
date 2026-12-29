@@ -1,0 +1,105 @@
+---
+title: "TorchTitan 开了编译，为什么还要捕获 CUDA 图"
+description: "从 RoPE 的局部编译追到训练图回放，区分编译、预热和捕获。用四组梯度累积比较整步图与逐组图的回放次数，定位回放后梯度消失的问题。"
+pubDate: 2026-12-29 10:12:00
+categories: ["📝学习"]
+tags: ["TorchTitan", "训练系统", "性能优化"]
+series: torchtitan
+part: "显存与性能"
+order: 12
+draft: false
+---
+
+import TitanMap from '../../components/torchtitan/TitanMap.astro';
+import PerfLanes from '../../components/torchtitan/PerfLanes.astro';
+import PerfBars from '../../components/torchtitan/PerfBars.astro';
+
+给旋转位置编码（RoPE）加上 `torch.compile` 后，几个小算子合成了一段计算，设备时间线上却还有大片空白。CPU 仍在逐个提交后续内核。更奇怪的是，打开训练图捕获后，写在前向函数里的 Python 计数器只在开头几次增加，训练日志里的损失却还在变。
+
+<TitanMap current={12} />
+
+两件事要分开验证。局部编译决定「这段函数怎样算」，设备图决定「这一串已经选好的设备操作怎样再次提交」。下面沿着 [TorchTitan 的标准 TrainingEngine](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/training_engine.py#L612-L712) 追踪这两层，设备图以 NVIDIA CUDA 为例。
+
+## RoPE 这个名字怎样变成一段编译后的函数
+
+先看 [Llama 3 的默认模型配置](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/llama3/model.py#L80-L95)。`local_compile.regions` 列出 `loss`、`fused_binary_activation`、`rope` 和 `residual_sum_and_norm`。这四个字符串是函数注册名。它们和激活重算使用的层内路径是两套独立的名字。
+
+<PerfLanes label="同一个 RoPE 调用经历了什么" columns={["导入模块","并行化模型","首次使用","后续训练"]}
+  lanes={[["函数编译","登记 rope 回调","+绑定编译版本","按输入跟踪和编译","满足条件时复用"],["设备图","-尚未参与","-尚未参与","预热时正常执行","+捕获后回放设备工作"]]}
+  caption="这里假设模型选择了 rope，且设备允许训练图捕获。后续回放已经录入的操作时，不再进入 RoPE 的 Python 函数。" />
+
+[local_compile 装饰器](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/local_compile.py#L65-L175) 登记的是回调列表。一个名字能指向多个实现，例如 [rope.py](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/common/rope.py#L284-L299) 有多处同名注册。`BaseModel.parallelize` 开头调用 `apply()`，逐个回调把内部函数绑定到原实现或编译包装器。需要换后端时，可以在 `LocalCompileConfig` 子类里覆写 `_compile`，统一指定编译器。
+
+对新算子，先用一个独立函数验证边界。下面示范注册和选择的过程，生产模型还要在前向里实际调用 `gated_product`。
+
+```python
+import torch
+from torchtitan.distributed.local_compile import local_compile
+
+@local_compile("demo_gate", is_batch_invariant=False, is_bitwise=False)
+def gated_product(x, gate):
+    return x * torch.sigmoid(gate)
+
+# 在模型并行化之前执行
+config.model.local_compile.regions = ["demo_gate"]
+```
+
+这个例子特意只选一个名字。`fullgraph=True` 要求这段函数完整成图，里面插入依赖张量值的 Python 分支就可能让编译失败。第一次调试先确认装饰器所在模块已导入，再确认模型真正调用了包装后的函数。名字没注册，`apply()` 会列出已知条目。
+
+还有三处开关容易让实验结论走样。
+
+- `bitwise_only=True` 只编译声明能逐位对齐的函数。RoPE 的浮点运算没有这个承诺，所以即使选中 `rope` 也会走原实现。逐位筛选与批次不变模式不能同时启用。
+- 开启 `debug.spmd_typechecking` 时，[配置校验](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/config/validation.py#L294-L300) 要求清空命名编译区域。清空以后，像 FlexAttention 这样通过 `local_compile.compile` 登记的常驻编译辅助函数仍可编译。
+- 异步通信结果传入编译区时，[_wait_async_collective_inputs](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/local_compile.py#L18-L63) 先等顶层参数中的异步张量就绪，用自动求导函数保留梯度路径。把这种张量塞进嵌套字典，会绕开这一层等待。
+
+## 捕获一次为什么只算一次真实训练
+
+[AcceleratorGraphWrapper](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/accelerator_graph.py#L519-L580) 先校验输入，再判断要预热、捕获还是回放。CUDA 捕获期间 Python 会执行一次，把设备操作录入图。包装器紧接着回放一次，才真正执行这些设备操作。对调用者来说，这次调用只处理了一份数据。
+
+预热也会真正消耗数据、改动状态。训练和优化器的包装器各预热两次，验证有自己的前向路径。假设每次更新只调用一次训练包装器，同时打开优化器图和支持捕获的验证。即便正常验证间隔为 100 步，启动时也会在每次更新后验证，直到验证图首次捕获成功。其他图要等它捕获完才开始录制。
+
+<PerfLanes label="打开验证图时，前三次更新的顺序" columns={["更新 1","更新 2","更新 3","后续更新"]}
+  lanes={[["训练与优化器","分别预热 1","分别预热 2","+分别捕获并回放","各自回放"],["随后验证","普通执行完整验证","+捕获并回放验证图","按验证间隔执行","到期时回放"]]}
+  caption="按行向下看，每次更新后再判断是否需要验证。示例前两步是启动验证，第 3 步已恢复每 100 步验证一次的安排。绿色标出首次捕获。两次训练预热是两次有效更新，不能当成空跑。" />
+
+为什么让验证抢先？[图管理器的显存池](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/ACCELERATOR_GRAPH.md#shared-pool-and-capture-order) 由训练、优化器和验证共用。验证先捕获并释放临时张量，训练捕获时才有机会复用那块地址。反过来，训练图长期持有的梯度可能让验证图另申请空间。验证使用随机数或修改模型缓冲区时，做数值对照还要保持验证次序一致。
+
+这里的「整步图」只含本次更新需要的全部前反向。梯度裁剪、有限值检查和更新可以由 `optim.enable_accelerator_graph=True` 另录一张图。[学习率调度与参数指数移动平均（EMA）](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/components/optim/optim.py#L161-L214) 留在更新图之外。
+
+## 四组梯度累积，录一大张还是反复放一小张
+
+没有流水线时，一个微批组就是一次本地前反向。有流水线时，它对应一次流水线调度，内部还会拆成多个微批。假设每步要累积四组，且已经完成预热。
+
+<PerfBars label="一次参数更新需要回放几次训练图" unit="次"
+  rows={[["逐组图 · 每次处理 1 组",4],["整步图 · 一次处理 4 组",1]]}
+  caption="两条路径处理相同的四组数据，只统计前反向训练图的回放次数。整步图内部也要算四组，不能据此推算加速倍数。" />
+
+| 观察项 | 整步图 | 逐组图 |
+| --- | --- | --- |
+| `training.accelerator_graph_per_microbatch_group` | `False` | `True` |
+| 更新间组数能否变化 | 组数要固定 | 可以变化，每组结构与收到梯度的参数集合要一致 |
+| 梯度清理 | 把引用设为 `None`，回放后恢复 | 每步用 `zero_grad(set_to_none=False)` 原地清零，组间累加 |
+| 混合分片数据并行（HSDP）的副本归约 | 最后一组统一归约 | 每组都归约，浮点加法顺序可能改变 |
+
+逐组图在一个更新里就可能完成两次预热。假设没有验证阻止捕获，第一组和第二组各预热一次，第三组捕获后立即回放，第四组直接回放。因为图输出复用固定地址，训练引擎会先 `clone()` 每组的损失和指标。若只把这些张量的引用追加到一个列表里，最后可能读到四份相同结果。
+
+[配置检查](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/training_engine.py#L219-L247) 还会拒绝逐组图搭配静默数据损坏检查的重放功能（SDC replay），或搭配 `defer_gradient_reduction=True`。每组执行同一张图，无法简单地只让最后一组同步梯度。
+
+## 回放写出了梯度，为什么优化器会跳过更新
+
+假设第一次反向为某个参数分配了梯度缓冲区 G，并让 `param.grad` 指向 G。下一步调用 `zero_grad(set_to_none=True)`，Python 引用被清掉。回放仍然按原地址往 G 写，但不会重新执行 Python 那句赋值。优化器拿到的可能仍是 `None`。
+
+<PerfLanes label="整步图中，梯度的地址与 Python 引用分开管理" columns={["捕获时","下次清梯度","回放反向","交给优化器前"]}
+  lanes={[["设备缓冲区","分配 G","保留地址","把新梯度写入 G","可读取新值"],["param.grad","指向 G","-清为 None","-仍是 None","+恢复为 G"]]}
+  caption="绿色一步由梯度状态管理器完成。图记录的是设备写入动作，Python 对象上的引用要单独恢复。" />
+
+[_AcceleratorGraphGradientState](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/accelerator_graph.py#L123-L211) 保存捕获时创建的梯度张量，回放后恢复引用。这样梯度可以在图内反向阶段才分配，显存池有机会复用前向已经释放的临时空间。逐组图采用另一种办法，直接保留预热时分配的梯度缓冲区，换来跨组连续累加的稳定地址。
+
+## 把捕获失败和回放错误分开排查
+
+1. **先确认设备真的支持捕获。** 仅把 `training.disable_accelerator_graphs` 设为 `False` 还不够。[运行时探测](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/accelerator_graph.py#L214-L237) 在此版本排除 ROCm 和 XPU，其他非 CUDA 设备还会尝试构造 `torch.accelerator.Graph`。外部后端要另外验证通信能否正确录入。
+2. **再看输入是否稳定。** 同一张图的张量形状、类型、设备必须保持一致。普通动态张量的值会复制进捕获用的地址，非张量参数连值都要固定。变长注意力还要给每个微批的文档数设置上界 `max_num_documents`，否则元数据形状会变。
+3. **捕获时检查 CPU 是否在等设备。** 把 `.item()`、显式设备同步和流水线元数据交换移出去。开启专家并行（EP）时还要检查 [token 分发器的校验](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/config/validation.py#L266-L293)，例如 HybridEP 的非阻塞容量参数。
+4. **回放后检查更新是否真的发生。** 固定数据和验证顺序，分别跑关闭命名编译与设备图、仅开命名编译、再开设备图的三组对照。比较捕获后的损失、梯度范数和同一层权重的更新量。测吞吐时单列首次编译与捕获成本，稳态再看设备是否还在等 CPU。
+
+最初的 Python 计数器只能记录包装区进入 Python 的次数。要统计真实更新，请在捕获范围外读取训练引擎的步数。要验证局部编译收益，就在同样的图设置下比较目标内核的时间。两份测量分别回答了开头的两个问题。

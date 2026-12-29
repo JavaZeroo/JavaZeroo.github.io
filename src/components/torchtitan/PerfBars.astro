@@ -1,0 +1,37 @@
+---
+/**
+ * Proportional bars for illustrative memory or transfer volumes, starting at zero.
+ * Each row is [legend, amount]. unit applies to all amounts. label and caption
+ * specify the measured quantity and what the calculation leaves out.
+ */
+interface Props {
+  label: string;
+  caption: string;
+  unit: string;
+  rows: [string, number][];
+}
+const { label, caption, unit, rows } = Astro.props;
+const max = Math.max(...rows.map(([, n]) => n));
+---
+<figure class="perf-bars" aria-label={label} data-no-zoom>
+  <strong>{label}</strong>
+  {rows.map(([name, n]) => (
+    <div class="perf-row">
+      <div class="perf-key">{name}</div>
+      <b>{n} {unit}</b>
+      <div class="perf-track" aria-hidden="true"><div style={`width:${n / max * 100}%`}></div></div>
+    </div>
+  ))}
+  <figcaption>{caption}</figcaption>
+</figure>
+<style>
+  .perf-bars { margin:1.7rem 0; color:var(--text); font-size:.94rem; line-height:1.6; }
+  .perf-row { margin:.8rem 0; display:grid; grid-template-columns:1fr auto; gap:.18rem .75rem; align-items:end; }
+  .perf-key { overflow-wrap:anywhere; }
+  .perf-row b { font-variant-numeric:tabular-nums; }
+  .perf-track { grid-column:span 2; background:var(--surface-2); }
+  .perf-track, .perf-track div { border-radius:5px; height:12px; }
+  .perf-track div { background:var(--cat-indigo); }
+  .perf-row:last-of-type .perf-track div { background:var(--cat-emerald); }
+  .perf-bars figcaption { font-size:.89rem; color:var(--text-2); }
+</style>

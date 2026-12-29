@@ -1,0 +1,28 @@
+---
+/** 专栏阅读地图。current 为当前文章序号，链接来自站点实际发布的文章。 */
+import { getPosts, urlOf } from '../../utils/posts';
+interface Props { current: number }
+const {current} = Astro.props;
+const names = ['扩展机制','配方','训练引擎','模块协议','进程网格','上下文并行','流水线','专家并行','FSDP','FlexShard','激活重算','编译与图','低精度','数据','优化器','断点','性能诊断','RL 架构','生成','策略训练','权重同步','接入模型','GraphTrainer','SFT 与 LoRA','容错训练'];
+const posts = (await getPosts()).filter(p=>p.data.series === 'torchtitan').sort((a,b)=>a.data.order-b.data.order);
+const groups = [...new Set(posts.map(p=>p.data.part))];
+---
+<nav class="ttmap" aria-label="TorchTitan 专栏阅读地图">
+  {groups.map(g=><div class:list={{here:posts.some(p=>p.data.part===g && p.data.order===current)}}>
+    <strong>{g}</strong>
+    <div>{posts.filter(p=>p.data.part===g).map(p=><a href={urlOf(p)} title={p.data.title} aria-current={current===p.data.order?'page':undefined}>
+      <small>{String(p.data.order).padStart(2,'0')}</small>{names[p.data.order-1]}
+    </a>)}</div>
+  </div>)}
+</nav>
+<style>
+.ttmap {border:1px solid var(--border-2);border-radius:12px; padding:.45rem; margin:1.5rem 0;font-size:.84rem;line-height:1.5}
+.ttmap>div { display:grid;grid-template-columns:7em 1fr;align-items:baseline;padding:.24rem;border-radius:7px;gap:.25rem }
+.ttmap strong {font-size:.8rem; padding-left:.45rem;color:var(--text-2)}
+.ttmap .here {background:var(--surface-2)}
+.ttmap>div>div {display:flex;flex-wrap:wrap;gap:.14rem}
+.ttmap a {padding:.16rem .42rem; white-space:nowrap;color:var(--text-2);text-decoration:none;border-radius:.3rem;}
+.ttmap small {font-variant-numeric:tabular-nums;margin-right:.26rem;opacity:.85}
+.ttmap a:hover, .ttmap a[aria-current] {color:var(--text);background:color-mix(in srgb,var(--cat-emerald) 17%, transparent);box-shadow:inset 0 0 0 1px var(--cat-emerald)}
+@media(max-width:600px){.ttmap>div{grid-template-columns:1fr;gap:.08rem}.ttmap a{font-size:.79rem;padding:.14rem .32rem}}
+</style>

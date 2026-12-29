@@ -1,0 +1,114 @@
+---
+title: "合并两次线性投影，TP 该切哪一维？读懂 TorchTitan 的 Module 和 ShardingConfig"
+pubDate: 2026-12-29 10:04:00
+description: "用一对门控投影拆解 Module 如何在 meta 设备上切参数、检查激活布局，以及 local_spmd 为什么允许在卡内展平权重。附 CPU 分片验证脚本与开发核对表。"
+categories: ["📝学习"]
+tags: ["TorchTitan", "训练系统", "张量并行", "SPMD"]
+series: torchtitan
+part: "模块与并行"
+order: 4
+draft: false
+---
+
+import TitanMap from '../../components/torchtitan/TitanMap.astro';
+import ParallelTrace from '../../components/torchtitan/ParallelTrace.astro';
+
+把前馈网络的两次矩阵乘法合并后，单卡测试都过了。上两卡，权重也恰好各占一半，可第一张卡只算出了门控值，第二张卡只有待门控的特征。两边都没法做下一步逐元素乘法。该改权重形状、分片声明，还是加一次通信？
+
+<TitanMap current={4} />
+
+## 两张卡都要拿到配对的 gate 和 up
+
+看 [make_ffn_config](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/common/config_utils.py#L300-L332)。SwiGLU 前馈层把门控投影 `w1`（gate）和特征投影 `w3`（up）合在一个列并行模块 `ColumnParallelLinear` 里，命名为 `w13`。配置里的 `num_linears=2` 让权重保留一个长度为 2 的投影维度。gate 经过激活函数后，逐元素乘上 up 的对应特征。
+
+举个便于手算的例子。输入宽度 D 为 4，每组输出宽度 F 为 6。按 PyTorch 的权重顺序，每个输出特征占一行。给 gate 的六行编上 G0 到 G5，给 up 的六行编上 U0 到 U5。两张卡做张量并行（TP）时，每张卡都该拿到三对同行号的权重。
+
+<ParallelTrace label="先展平与保留投影维度的切法对比" rows={[
+  {action:"原始权重 [2, 6, 4] · G0 到 U5 各代表含 4 个数的一行", cells:["gate　G0 G1 G2 G3 G4 G5\nup　U0 U1 U2 U3 U4 U5"]},
+  {action:"从相同权重出发，分别尝试两种切法", cells:["错误切法\n展成 [12, 4] 后切第 0 维","正确切法\n保留 [2, 6, 4] 切第 1 维"]},
+  {action:"两种切法各卡得到的行", cells:["卡 0 · 只有 gate\nG0 G1 G2 G3 G4 G5\n卡 1 · 只有 up\nU0 U1 U2 U3 U4 U5","卡 0 · 特征 0 到 2\nG0 G1 G2 和 U0 U1 U2\n卡 1 · 特征 3 到 5\nG3 G4 G5 和 U3 U4 U5"]}
+]} caption="两种切法每卡都有 6 行 × 4 列 = 24 个数。只有保留投影维度的切法，才能让同一张卡直接算出三对特征的乘积。" />
+
+TorchTitan 用 [stacked_colwise_sharding_config](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/common/decoder_sharding.py#L166-L190) 声明这件事。下面保留权重、输入和输出三个关键字段，省略了可选的偏置。
+
+```python
+ShardingConfig(
+    state_shardings={"weight": dense_param_placement(tp=spmd.S(1))},
+    input_shardings={"input": input_layout},
+    output_shardings=SpmdType(
+        {DP: spmd.V, CP: spmd.V, TP: spmd.V},
+        partition_spec=spmd.PartitionSpec((DP, CP), None, TP),
+    ),
+    local_spmd=True,
+)
+```
+
+SPMD（Single Program, Multiple Data）指多个进程执行同一份程序，各自处理不同数据。这里把每个进程叫作一个 rank，例子按一卡一个 rank 计算。读上面几行时，要分清进程网格、张量维度和输出布局。
+
+- `TP` 是**进程网格上的轴**，回答哪些 rank 一起切权重。这里数据并行（DP）和上下文并行（CP）的并行度都是 1，即不启用。
+- `dense_param_placement` 为权重指定布局。`S` 代表 Shard（分片），`S(1)` 里的 1 是**张量维度**，从 0 开始数。权重形状是 `[2, F, D]`，所以切 F。单组投影的权重只有 `[F, D]`，那时才用 `S(0)`。
+- 输入形状为 `[token 数, D]`，输出的全局形状是 `[token 数, 2, F]`。为表达多个轴切同一维的顺序，这里先用 `V`（Varying）表示各 rank 上的值可以不同，再用 `PartitionSpec` 指明切法。第 0 维先按 DP 再按 CP 切，第 1 维用 `None` 保留两组投影，第 2 维按 TP 切。
+
+输入的 `input_layout` 由前一层的残差布局决定。开启序列并行（SP）时，残差按 token 分给 TP 组里的两张卡，8 个 token 每卡拿 4 个。这里先关掉 SP，两张卡都看到完整的输入 `[8, 4]`。
+
+## build 先记录布局，模型并行化时才切权重
+
+TorchTitan 的 `Module` 继承自 PyTorch 的 `nn.Module`，额外提供了配置构建和并行化接口。假设 `cfg` 是上面的 `w13` 配置实例，直接调用 `cfg.build()` 后打印权重，为什么还是 `[2, 6, 4]`？[Module.Config.build](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/base/module.py#L119-L153) 先构造实例，再给实例挂上初始化方法和分片声明。此时模型通常还在 meta 设备上，只有形状、类型等信息。
+
+<ParallelTrace label="非流水线训练中 w13 从构造到首次前向的形状变化" rows={[
+  {action:"TrainingEngine 在 meta 设备构造模型", cells:["build()　全局形状 [2, 6, 4]"]},
+  {action:"Module._parallelize 递归到 w13，检查 F 能否平分", cells:["卡 0 · [2, 3, 4]","卡 1 · [2, 3, 4]"]},
+  {action:"应用重算和存储分片策略后，执行 to_empty → init_weights", cells:["卡 0 · 初始化 [2, 3, 4]","卡 1 · 初始化 [2, 3, 4]"]},
+  {action:"第一次前向，输入都是 [8, 4]", cells:["卡 0 · 输出 [8, 2, 3]\n输出特征 0 到 2","卡 1 · 输出 [8, 2, 3]\n输出特征 3 到 5"]}
+]} caption="这里只画 TP，两张卡的分片形状相同、特征编号不同。meta 阶段切出的分片还不占用相应的权重显存。" />
+
+要跟踪代码，可以在 [TrainingEngine._initialize_model](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/training_engine.py#L426-L519) 和 [BaseModel.parallelize](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/base/model.py#L149-L173) 各打一个断点。常规训练先选择本地算子的编译实现，再递归并行化模块，接着配置[激活重算](/2026/12/29/torchtitan-11-remat-and-loss/)和[数据并行侧的参数存储分片](/2026/12/29/torchtitan-09-fsdp-storage/)。meta 张量没有数据可供复制，因此引擎用 `to_empty` 在目标设备分配空存储，再调用 `init_weights` 填入实际数值。创建初始检查点有专门的分支，会跳过常规的非流水线并行化。
+
+[Module._parallelize](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/base/module.py#L329-L399) 先处理子模块，再处理自己。遇到自身不持有状态的普通容器时，它会继续查找内部的子模块。若一个普通 `nn.Module` 自己持有参数或缓冲区，框架就会报错，因为它不知道怎么给这部分状态分片。上游的 `Linear(nn.Linear, Module)` 同时复用 PyTorch 的参数注册方式和 TorchTitan 的并行协议。
+
+轮到 `w13` 时，`_distribute_states` 只看它自己持有的状态。它按名称查布局，检查参数在 TP 或专家并行轴上能否均分，随后调用 [spmd_distribute_tensor](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/spmd_types.py#L299-L348) 切出本地部分并重新注册。把示例中的 F 改成 7，就能在进入矩阵乘法之前发现问题。重新注册会替换原来的 `Parameter` 对象。如果自定义内核在并行化之前缓存了旧引用，它仍然指向原来的 meta 张量。
+
+## local_spmd 把展平操作限制在单卡内部
+
+权重切好以后，每张卡可以把本地的 `[2, 3, 4]` 展成 `[6, 4]`，做一次矩阵乘法，再把结果从 `[8, 6]` 还原成 `[8, 2, 3]`。这时卡 0 的六行是 G0、G1、G2、U0、U1、U2。放回全局的 12 行里看，它们分成两段，无法用一次连续平分来描述。
+
+默认的全局类型检查要为中间结果推导分片布局。展平后的这两段不连续，无法写成单一的 `S(0)`，所以这里启用 `local_spmd=True`。[模块包装代码](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/base/module.py#L525-L612) 用 `spmd.local_map` 给这段计算声明输入、输出类型。内核可以在本地临时改形状，返回时仍须满足外部约定。下面跟踪卡 0 的一次本地调用。
+
+<ParallelTrace label="卡 0 在本地展平两组投影，恢复形状后返回" rows={[
+  {action:"进入 local_map", cells:["输入 [8, 4]，本地权重 [2, 3, 4]"]},
+  {action:"只在本地合并相邻的前两维", cells:["权重 [6, 4] · G0 G1 G2 U0 U1 U2"]},
+  {action:"矩阵乘法后恢复投影维度", cells:["[8, 6] → [8, 2, 3]"]}
+]} caption="这次展平只改本地视图。返回时 gate 和 up 仍然各有三列。" />
+
+写后端时有三处需要同时核对。
+
+| 检查点 | 改错后会怎样 |
+| --- | --- |
+| `forward(self, input)` 的形参名 | 改成 `x` 却保留配置键 `input`，包装本地计算时找不到对应的输入类型 |
+| `output_shardings` | 本地模式下漏填会触发断言。返回多个张量时要分别描述布局 |
+| [Linear._linear](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/common/linear/linear.py#L145-L184) 的返回形状 | 它返回展平的投影结果，外层还要调用 `_unflatten_output`。替换内核时要保留这个约定 |
+
+**布局声明本身不会帮你补通信。** 开启类型检查时，普通模块边界会检查已声明的张量输入和单张量输出。外层的 `_assert_output_type` 会跳过元组等嵌套返回值。即使类型检查通过，也不能证明内核把 U0 和 G0 配在了一起。
+
+## 用一组刻意不对称的权重检查分片顺序
+
+下面的 CPU 小实验只验证行号和形状。给每行填不同的值，再让输入只选第一列，输出的每个数都是某行的首元素。把它除以列宽 4，才得到展平后的全局行号。
+
+```python
+import torch
+import torch.nn.functional as F
+
+weight = torch.arange(48, dtype=torch.float32).reshape(2, 6, 4)
+x = torch.eye(4)[:1].repeat(8, 1)
+reference = F.linear(x, weight.flatten(0, 1)).unflatten(-1, (2, 6))
+parts = []
+for local in weight.chunk(2, dim=1):
+    y = F.linear(x, local.flatten(0, 1)).unflatten(-1, (2, 3))
+    parts.append(y)
+torch.testing.assert_close(torch.cat(parts, dim=2), reference)
+print(parts[0][0].tolist())  # [[0., 4., 8.], [24., 28., 32.]]
+```
+
+真正换内核时，再用同一份上游梯度比较输入梯度和权重梯度。可以参考[上游两卡异步投影测试](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/tests/unit_tests/gpu/models/common/test_distributed_linear.py#L88-L147)。它按第 1 维切权重，按第 2 维切输出梯度，最后分别核对每张卡上的结果。
+
+还有一个问题留给[下一篇](/2026/12/29/torchtitan-05-mesh-tp-sp/)。当两张卡最初各拿 4 个 token，谁负责让 `w13` 看到全部 8 个？

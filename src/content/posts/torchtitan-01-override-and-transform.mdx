@@ -1,229 +1,154 @@
 ---
-title: "别在模型里写 if is_npu 了：从一个 PR 看懂 TorchTitan 的 Transform 与 Override"
+title: "给 TorchTitan 换一个昇腾算子，什么时候用 Transform，什么时候用 Override？"
 pubDate: 2026-12-23 09:30:00
-description: "拿一个 torchtitan-ascend 真实需求（换 NPU 融合 RMSNorm + 开 4 卡 CP）从头走到尾：先看最顺手的两种烂写法怎么在多卡和上游升级时翻车，再用 5 步交互演进讲透 TorchTitan「先改配置图纸，再 build 并行落地」的设计哲学，以及 Transform、Override 怎么用、什么时候用。"
-categories:
-  - "📝学习"
-tags:
-  - "TorchTitan"
-  - "训练系统"
-  - "软件设计"
-  - "Ascend"
+updatedDate: 2026-12-30
+description: "从两卡 Ulysses 配方和一个融合 RMSNorm 示例出发，用五步交互图说明配置如何变成多卡模型，检查替换范围、分片和算子精度。"
+categories: ["📝学习"]
+tags: ["TorchTitan", "训练系统", "软件设计", "Ascend"]
 series: torchtitan
 part: "配置与扩展"
 order: 1
 draft: false
 ---
 
+import TitanMap from '../../components/torchtitan/TitanMap.astro';
 import ConfigEvolution from '../../components/torchtitan/ConfigEvolution.astro';
 import TransformDag from '../../components/torchtitan/TransformDag.astro';
 import OverrideMechanism from '../../components/torchtitan/OverrideMechanism.astro';
 
-假设你刚加入 `torchtitan-ascend`，领到第一个开发任务：
+假设你在给 TorchTitan 适配昇腾。团队要把一条长序列分给两张卡处理，还想试试融合版的均方根归一化算子（RMSNorm）。同事要在同一台机器上对照精度，最好能单独关掉融合算子，保留两卡并行。你会把这两个开关放在哪里？
 
-> **把 Qwen3 / Llama3 的 `RMSNorm` 换成昇腾 NPU 的融合算子，再把 4 卡 Context Parallel（CP）跑起来。** 要求：别搞坏多卡并行，下周上游 `pytorch/torchtitan` 发新版还要能平滑合并。
+<TitanMap current={1} />
 
-如果照着以前改 PyTorch 或 Megatron 代码的肌肉记忆上手，八成会写出下面两种代码之一——然后在 Code Review 里被打回来。
+在模型的 `forward` 里检查设备类型，所有昇腾任务就都会走新算子。同一台机器上要做对照，就得额外维护一个开关。另一个办法是等模型并行化结束，遍历 `named_modules()` 换掉归一化层。新模块却可能错过前面已经完成的参数分片、输入布局检查和编译设置。即使单卡算对了，也未必能接上多卡训练。
 
-## 为什么「最顺手」的两种写法都会翻车
+更合适的时机是**模型实例化之前**。先在训练配方（返回配置对象的 Python 函数）里用 Transform 把注意力改成支持上下文并行（CP）的版本，再让启动命令用 Override 选中外部包里的归一化实现。删去这条命令行选项，两卡注意力保持不变。
 
-**烂写法一：直接去改上游模型文件。** 打开 `torchtitan/models/common/rmsnorm.py`，在 `forward` 里加个分支：
+选哪一个，先看改动的范围和时机。
 
-```python
-if torch.npu.is_available():  # ❌ 污染上游核心文件
-    return torch_npu.npu_rms_norm(x, self.weight, self.eps)[0]
-```
+| 需求 | 选择 | 原因 |
+|---|---|---|
+| 配方里要联动多层，或声明变换之间的依赖 | Transform | `apply_transforms` 接收外层配置用于复制和校验，每个变换只改 `model` 子树 |
+| 需要按启动参数替换兼容的组件 | Override | `Trainer` 初始化时扫描整棵配置树，连 `optim`、`loss` 和 `dataloader` 也能替换 |
 
-跑单卡确实通了，但埋了两个雷：下周上游重构 `rmsnorm.py`，你的分支立刻冲突；更糟的是，同事想在 NPU 上跑原生 PyTorch 对齐精度，因为写死了硬件判断，**关都关不掉**。
+<ConfigEvolution caption="点下一步，分别观察注意力和归一化节点何时改变。左侧是配置，右侧是据此构造的模块。昇腾实现是示意代码。" />
 
-**烂写法二：不改上游文件，等模型建完后做 monkey-patch。** 写一段脚本遍历 `model.named_modules()`，把里面的 `RMSNorm` 偷换成 `NpuRMSNorm`：
-
-```python
-for name, mod in model.named_modules():  # ❌ 房子盖好了才砸墙
-    if isinstance(mod, RMSNorm):
-        setattr(parent, attr, NpuRMSNorm(...))
-```
-
-单卡依然能跑，一开 8 卡 TP + FSDP 直接炸。因为模型 `build()` 完之后，TorchTitan 早就把参数按并行策略切好、套上 FSDP 和 SPMD 类型检查了；你半路硬塞进去一个新模块，权重没切分，编译边界也全断了。
-
-这两种写法别扭在同一个地方：**你总想在房子盖好（`nn.Module` 建完）之后去砸墙。**
-
-TorchTitan 的设计哲学刚好反过来：**先拼出一张纯 Python 的「施工图纸」（配置树），所有改造都在「改图纸」阶段做完，最后照着改好的图纸一次性盖房子。**
-
-先点一遍下面的 5 步动画，30 秒看清这整套玩法怎么运转（本文代码均核对自 `pytorch/torchtitan` commit `fc475e1`）：
-
-<ConfigEvolution caption="按「下一步」或点「▶ 播放」看同一棵配置树怎么经过 Transform 和 Override，最后落地成真正跑在卡上的并行模型。" />
-
-看懂这 5 步，TorchTitan 配置和扩展系统的骨架你就掌握了八成。下面一步步拆开，只讲真正会用到、以及写 PR 最容易踩坑的地方。
-
-## 第 0 步：先看懂「施工图纸」长什么样
+## 第一步，找到要改的配置节点
 
 <ConfigEvolution step={0} />
 
-在 TorchTitan 里，**几乎每个组件都自带一个嵌套的 `Config`（纯 Python dataclass）**——不只是模型里的 `RMSNorm`、`Attention`、`Linear`，连优化器、loss、dataloader 都是（基类叫 `Configurable`，在 `torchtitan/config/configurable.py`）。
+[Trainer.Config](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/trainer.py#L52-L131) 是一棵由 Python 对象组成的树。根下面有模型、损失函数、数据加载器等配置。沿着 `model.layers` 走进某一层，能找到负责具体计算的注意力配置，以及描述张量如何分片的 `ShardingConfig`。
 
-图纸之所以这么好用，靠两个小设计：
+每个组件知道自己的配置如何变成实例。[Configurable](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/config/configurable.py) 将配置类的 `_owner` 指向组件类。替换 `RMSNorm.Config` 后，下一次对新配置调用 `build()`，构造的就是新组件。此时不用先创建一个旧的归一化层，也不用复制它的参数。
 
-- **拿着图纸直接造对象**：你不需要写工厂函数，`Configurable` 在类定义时自动把 `Config._owner` 指回组件类，调用 `cfg.build()` 就能实例化出对应的模块。
-- **整棵图纸可以像查目录一样原地替换**：任意 `Config` 都自带 `traverse(目标类)`，递归吐出 `(路径, 节点, 父对象, 字段名)`，想把树里哪一层换成别的实现，直接改父对象属性就行。
-
-最关键的是：**在 `build()` 之前，整棵 `Trainer.Config` 只是一堆 Python 对象，显存占用 0 MB，进程组还没建。** 甚至每层将来在多卡上怎么切分（`ShardingConfig`），也已经作为字段提前写进图纸里了。
-
-所以想给模型加功能、换算子，永远不要去动建好的 `nn.Module`，而是趁它还是张图纸的时候把它改掉。TorchTitan 为「改图纸」提供了两把工具：**`Transform`** 和 **`@override`**。
-
-## 第 1 步：开 4 卡 CP——用 `Transform` 改模型图纸
+## 第二步，用 Transform 改写注意力
 
 <ConfigEvolution step={1} />
 
-回到需求的第一半：**怎么把单卡注意力改成 4 卡 Context Parallel？**（CP 本身的通信原理见[并行总览](/2026/09/05/llm-parallel-overview/)，这里只看代码怎么接。）
+以 [Muse Glimmer 的两卡配方](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan_recipes/models/muse_glimmer.py#L146-L169) 为例。Ulysses 先让每张卡持有一段序列，再通过卡间交换，让每张卡对一部分注意力头计算整条序列。为此，配方要同时选好切分方式和注意力实现。这里用支持变长文档的 `varlen` 后端。
 
-很多人的第一反应是去模型定义里加个 `if cp_degree > 1:`。TorchTitan 不这么干：基础模型只管把单卡注意力写干净（比如变长注意力 `VarlenInnerAttention`），需要开 CP 时，在 Python 配方（recipe）里套一个 **`ContextParallelTransform`**：
-
-```python title="torchtitan_recipes/models/muse_glimmer.py（精简）"
+```python
+# 摘自 muse_glimmer_30b_ulysses_varlen_cp2，省略导入
 config = muse_glimmer_30b()
-config.parallelism.context_parallel_degree = 4
+config.parallelism.context_parallel_degree = 2
 config.parallelism.context_parallel_load_balancer = None
-# 改了影响分片的并行度，先按新 parallelism 重建基础图纸
-config.model = build_model_config("30B", attn_backend="varlen", parallelism=config.parallelism)
-
-config = apply_transforms(
-    config,
-    [
-        ContextParallelTransform(
-            inner_attention_map={
-                VarlenInnerAttention: UlyssesVarlenInnerAttention,
-                SlidingWindowVarlenInnerAttention: UlyssesSlidingWindowVarlenInnerAttention,
-            }
-        )
-    ],
+config.model = build_model_config(
+    "30B", attn_backend="varlen", parallelism=config.parallelism
 )
+config = apply_transforms(config, [
+    ContextParallelTransform(inner_attention_map={
+        VarlenInnerAttention: UlyssesVarlenInnerAttention,
+        SlidingWindowVarlenInnerAttention: UlyssesSlidingWindowVarlenInnerAttention,
+    })
+])
 ```
 
-这几行代码干的事非常直白：遍历 decoder 层的配置树，看到 `VarlenInnerAttention.Config` 就换成 `UlyssesVarlenInnerAttention.Config`，同时把窗口大小、缩放系数和原有的 `sharding_config` 原样继承过去。
+为什么映射表里有两项？模型里有的层看完整上下文，有的层只看滑动窗口。只换第一种，第二种仍会按单卡的方式理解本地数据。[ContextParallelTransform](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/config/transform/context_parallel.py) 遍历解码层和多 token 预测层。遇到没写进映射表的注意力类型，会当场报错。它跳过视觉编码器，避免把其中的注意力也换掉。
 
-### 为什么大费周章搞个 `Transform`，而不是自己写个替换函数？
+新配置类要继承当前配置类，`convert_config_type` 才能保留已有字段。换到使用多头潜在注意力（MLA）的其他模型时，还要留意一个额外分支。投影 `wkv_b` 会把压缩表示展开成各个头需要的 key 和 value，它的输入布局取决于通信发生的位置。先收集各卡的压缩表示再投影时，输入在 CP 组内有完整副本。先投影再做 Ulysses 交换时，输入仍按 token 切分。其他层的分片规则由构建模型配置的函数负责。
 
-当你同时开 CP、FP8 量化、FP32 `lm_head` 和 LoRA 时，自己手写替换脚本立刻会乱套——谁该先跑？谁和谁不能同时开？
+把并行度从 2 改成 4，需要重新看[头数和负载均衡的校验](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/config/validation.py#L309-L430)。例如张量并行度为 2、CP 为 4 时，普通 Ulysses 注意力的query 头数要能被 8 整除。key 和 value 头还有允许复制的特例，详见第 6 篇。
 
-`apply_transforms` 帮你兜了三层底：
+### 多个 Transform 能否交换顺序
 
-1. **自动排顺序、拦冲突**：`torchtitan/config/transform/relations.py` 里画好了一张依赖和冲突表（见下图）。比如 `LoRATransform` 会把其余所有层冻结成动态子类，一旦它先跑，后面 CP 和量化全会报错；异步 TP 和量化线性层目前不能混用。你把想要的 Transform 随便按什么顺序塞进列表，框架在动图纸前先查冲突、自动拓扑排序。
-2. **漏配立刻报错**：如果你把 `context_parallel_degree` 改成了 4，却忘了套 `ContextParallelTransform`，或者混合注意力模型少配了一种层，`apply_transforms` 末尾重跑 `__post_init__()` 时会立刻报错（`validate_context_parallel`），绝不让你带着错配置跑进训练。
-3. **给 `torchtitan-ascend` 的直接福利**：如果你想接一个昇腾专属的 CP 注意力（比如 NPU Ring 或 NPU Ulysses），**根本不用自己新写 Transform**——只要让你的类继承 `CPInnerAttention` 和对应的 `InnerAttention`，直接塞进内置 `ContextParallelTransform(inner_attention_map={...})` 就完事，排序、跳过视觉编码器和启动校验全白嫖。
+如果还要用低秩适配（LoRA）微调，未参与微调的配置可能会被换成动态生成的冻结子类。这时再换注意力，新配置未必继承那个动态子类。所以框架要求先改注意力，再加 LoRA。
 
 <TransformDag />
 
-:::details[想看源码细节？`ContextParallelTransform` 避开的三个暗坑]
-`torchtitan/config/transform/context_parallel.py` 只有 106 行，藏着三个很实用的工程细节：
+[apply_transforms](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/config/transform/apply.py) 深拷贝传入的配置，先排除互斥组合，再按照[依赖关系](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/config/transform/relations.py)排序，改写模型后重跑外层校验。记得接住返回值。只调用函数却继续使用旧变量，原来的注意力就不会变。外部变换可以通过 `contribute_relations` 声明自己的先后关系。
 
-1. **只遍历 `model.layers + mtp_layers`**：多模态模型里还有 `vision_encoder`，里面的视觉注意力在 CP 间是副本存储的，刻意跳过它，避免误换成 token 切分的 decoder CP。
-2. **用 `convert_config_type` 强校验子类继承**：要求替换后的 `CPInnerAttention.Config` 必须继承原来的 `InnerAttention.Config`，防止静默丢字段。
-3. **局部修正 MLA 的 `wkv_b` 分片**：AllGatherKV 模式下 `wkv_b` 跑在 all-gather 之后（`cp=spmd.R`），Ulysses 模式下跑在 all-to-all 之前（`cp=spmd.S(0)`），Transform 只精准改这一个子节点的分片，从不越界重算整棵模型的分片。
-:::
-
-## 第 2 步：换昇腾融合 RMSNorm——用 `@override` 实现上游零改动
+## 第三步，用 Override 选择融合算子
 
 <ConfigEvolution step={2} />
 
-现在看需求的第二半：**把 `RMSNorm` 换成昇腾融合算子，并且一行上游核心代码都不改。**
+把两卡配方交给其他团队时，你可能不知道他们会用哪种加速卡。把硬件实现留在外部包里，启动时按完整函数名启用，就能让同一份配方服务于不同后端。
 
-这正是 **`@override`**（`torchtitan/config/override.py`）的出场时机。你在自己的外部仓库 `torchtitan_ascend` 里新建一个文件，做三件事：
+下面参考[上游高精度 RMSNorm 示例](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan_recipes/overrides/higher_precision_rms_norm.py)写出接口骨架。假设外部包已经注册了 `npu_rms_norm`，支持当前权重和精度，并提供形状推断所需的 fake 实现与反向传播。这里没有提供昇腾内核。
 
-1. 用 PyTorch 原生 `torch.library.custom_op` 注册昇腾算子（补齐 `register_fake` 和 `register_autograd`，让 `torch.compile` 和反向传播都认得它——TorchTitan 刻意不造自己的 op override API）；
-2. 包成一个继承自 `RMSNorm` 的子类 `NpuRMSNorm`，保持权重名字不变；
-3. 挂上 `@override` 注册一个工厂函数：
-
-```python title="torchtitan_ascend/overrides/npu_rms_norm.py（示意）"
+```python
+# torchtitan_ascend/overrides/npu_rms_norm.py
 from dataclasses import dataclass, replace
 import torch
 from torchtitan.config import derive, override
-from torchtitan.models.common.rmsnorm import RMSNorm
+from torchtitan.models.common.nn_modules import RMSNorm
 
 class NpuRMSNorm(RMSNorm):
     @dataclass(kw_only=True, slots=True)
     class Config(RMSNorm.Config):
         pass
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return torch.ops.torchtitan_ascend.npu_rms_norm(x, self.weight, self.eps)
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        return torch.ops.torchtitan_ascend.npu_rms_norm(
+            input, self.weight, self.eps
+        )
 
-@override(target=RMSNorm.Config, exact=True, description="Ascend NPU fused RMSNorm")
+@override(target=RMSNorm.Config, exact=True, description="Ascend fused RMSNorm")
 def npu_rms_norm(cfg: RMSNorm.Config) -> NpuRMSNorm.Config:
-    sharding_config = cfg.sharding_config
-    if sharding_config is not None:
-        # 自定义算子对 SPMD 类型传播是黑盒，标成局部 SPMD 区域由边界接管
-        sharding_config = replace(sharding_config, local_spmd=True)  # [!code highlight]
-    return derive(cfg, NpuRMSNorm.Config, sharding_config=sharding_config)
+    layout = cfg.sharding_config
+    if layout is not None:
+        layout = replace(layout, local_spmd=True)
+    return derive(cfg, NpuRMSNorm.Config, sharding_config=layout)
 ```
 
-启动训练时，在命令行加一个 `--override`（或者写进 recipe 的 `config.override.imports`）：
+这里有三个容易被代码审查漏掉的细节。
+
+- `exact=True` 只选原始配置。某个子类可能有额外的计算逻辑，融合核未必支持。
+- `derive` 浅拷贝共有字段，避免手写构造函数时漏掉分片和初始化信息。
+- 单程序多数据（SPMD）指多个进程运行相同的程序，分别处理自己的数据。`local_spmd=True` 允许每个进程在声明好的输入输出边界内独立执行本地算子。原配置用 `input` 这个名字查找布局，所以签名也保留 `input`。第 4 篇会用具体张量解释这个约定。
+
+在已有的两卡启动命令中，保留下面的配方选择，最后一行控制融合算子。它要求外部包已经安装，模块路径与示意代码一致。
 
 ```bash
-python -m torchtitan.train \
-  --module torchtitan_recipes.models.llama3 --config llama3_8b \
-  --override torchtitan_ascend.overrides.npu_rms_norm.npu_rms_norm
+--module torchtitan_recipes.models.muse_glimmer \
+--config muse_glimmer_30b_ulysses_varlen_cp2 \
+--override torchtitan_ascend.overrides.npu_rms_norm.npu_rms_norm
 ```
 
-想要关掉融合核对齐精度？把这行 `--override` 删掉就行。上游仓库一行没动，合并零冲突。想给同一算子传不同调优参数，直接在后面拼 JSON（如 `--override 'pkg.mod.fn={"block_size": 256}'`），也不用往上游 Config 里加厂商字段。
+### 两个 Override 都想改同一层怎么办
 
-### 写 `@override` 最容易踩的四个坑
-
-看着很简单，但在 `torchtitan-ascend` 里提 PR 时，下面四个坑几乎人人踩过一次：
-
-- **坑 1：手写 `NpuRMSNorm.Config(dim=cfg.dim, eps=cfg.eps)`**。千万别手抄字段！上游哪天给 `RMSNorm.Config` 加了个新字段（最致命的是 `sharding_config`），手抄不会报错，只会静默退回默认值。一律用 **`derive(cfg, NpuRMSNorm.Config, ...)`**，自动浅拷贝所有共享字段。
-- **坑 2：忘了加 `exact=True`**。`@override` 默认连子类一起匹配。如果你的内核只支持标准 `RMSNorm`，或者目标换成了 `Linear.Config`（前一步 Transform 可能已经把部分层转成了量化子类），漏掉 `exact=True` 就会把特化子类一锅端。
-- **坑 3：忘了写 `local_spmd=True`**。你的 NPU `custom_op` 对 `spmd_types` 是黑盒，不加这句（参考上游官方样板 `torchtitan_recipes/overrides/higher_precision_rms_norm.py`），开启 SPMD 检查立刻报错；要是连 `sharding_config` 都弄丢了，开 TP/EP 时会被 `Module._parallelize()` 直接抛 `RuntimeError`。
-- **坑 4：想在 `import torchtitan_ascend` 时自动检测 NPU 偷偷生效**。行不通，也是设计红线。框架只认显式列在 `override.imports` 里的 `module.function`——就算一个文件注册了 5 个 `@override`，也只激活被点名的那一个。
-
-如果团队里同时启用了两个 Override（比如有人按层 A/B 测试两个 Norm 内核，或者有人想整块换 `MoE.Config` 又有人想换里面的 `Linear.Config`），框架怎么判冲突？直接看图：
+[apply_overrides](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/config/override.py#L380-L520) 先列出各工厂函数要替换的节点，再检查重叠。比如 A 和 B 分别改第 0 层和第 1 层，可以共存。如果 A 换整层，B 又要换这一层里的投影，执行顺序就会影响结果，框架会拒绝这种组合。新生成的配置也不会被下一条规则再匹配一次。
 
 <OverrideMechanism />
 
-核心一句话：**先扫完原始图纸收集全部命中，再按「节点」查冲突（同节点或父子嵌套直接报错，同类不同层可以共存），最后一次性替换且绝不重遍历产物**——所以多个 Override 谁写在前、谁写在后，结果完全一样。
+命令行的 `--override` 会把选择的函数追加到 `override.imports`。装饰器的 `fqns` 则用全限定名（Fully Qualified Names）指定从配置根开始匹配的路径模式。预训练可以写 `model.layers.0.*`。强化学习里，`trainer.model` 和 `generator.model` 可能同时存在。只想改训练端就要写清前缀。启动后看日志中的 `matched` 和路径，如果所有规则都没命中，框架只会发出警告。
 
-:::details[小细节：Override 的 `fqns` 路径写法与 `--print-config`]
-- **路径前缀**：Transform 只扫 `model`，路径从 `layers.0...` 起；Override 扫整棵 `Trainer.Config`，路径从根起（如 `model.layers.0.attention`、`optimizer`）。写 `fqns` 建议带通配符 `"*.layers.*"`，预训练和 RL（`trainer.model.*` / `generator.model.*`）都能命中。
-- **为什么 `--print-config` 看不到 Override 后的结果**：CLI 的 `ConfigLoader.load()` 只把 `--override` 追加进列表就退出打印了；真正执行 `apply_overrides` 是在进入 `Trainer.__init__` 之后。想看生效后的最终配置，把 `config.debug.print_config` 设为 `True`。
-:::
-
-## 第 3–4 步：图纸改完之后，训练到底怎么跑起来的
+## 第四步，分配权重并核对分片
 
 <ConfigEvolution step={3} />
 
-把整次训练从头到尾串起来，其实就三行代码（`torchtitan/train.py`）：
+容易混淆的是两次 `build()`。在[训练入口](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/train.py)，顶层 `config.build()` 进入 `Trainer` 构造函数，先应用 Override。之后 [TrainingEngine](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/training_engine.py#L426-L519) 才在 `meta` 设备上调用 `model_config.build()` 构造模型。此时参数有形状和类型，还没有分配权重数据。
 
-```python title="torchtitan/train.py"
-config = ConfigLoader().load()  # ① 跑 Recipe + apply_transforms()，把 --override 塞进列表
-trainer = config.build()        # ② apply_overrides() → 建进程组 → meta 建模型并并行化 → 建优化器
-trainer.train()                 # ③ 加载断点，循环 forward_backward() + optim_step()
-```
+普通非流水线路径依次绑定本地编译实现、应用模块分片、设置激活重算和存储分片。`to_empty` 为本地参数分配存储，`init_weights` 再填入初值。这减少了构造阶段的显存需求，训练时仍要为激活和临时缓冲区留空间。
 
-看清楚这里面**为什么先 Transform、再 Override、最后才建进程组和模型**：
+## 第五步，让两组实验只差一个开关
 
-1. **为什么 `Transform` 在前、`Override` 在后？** 核心特性（CP、量化、LoRA）先在已知的标准图纸上跑完；外部硬件 Override 叠在最上面，看到的是改好后的图纸——比如你替换外层 MLA 时，能直接检查 `isinstance(self.inner_attention, CPInnerAttention)` 来兼容前一步开的 CP（上游样板 `fused_mla.py` 就是这么写的）。
-2. **为什么要在 `meta` 设备上先 `build()` 再 `parallelize()`？** 进入 `TrainingEngine`（TorchTitan 把管数据/日志的 `Trainer` 和管分布式执行的 `TrainingEngine` 拆成两层，让预训练和 RL 共用同一台引擎）后，框架在 `torch.device("meta")` 上零显存把改好的图纸实例化成空壳，按固定顺序套上 `local_compile` → `Module._parallelize()`（读取你图纸里的 `ShardingConfig` 与 `local_spmd=True`）→ 激活重算 → FSDP，**全部切分完才 `to_empty()` 分配单卡显存并初始化权重**。千亿模型建图也不会在单卡 OOM。
-3. **Checkpoint 怎么办？** 原生 DCP 训练断点直接按模块自己的物理参数布局存取，不要在 Override 模块里挂一堆 hook 边存边拆；需要转成 Hugging Face 权重名时，统一放到模型级的 `BaseStateDictAdapter`。
+<ConfigEvolution step={4} />
 
-走到第 4 步 `trainer.train()` 时，你的 `NpuRMSNorm` 和 `UlyssesVarlenInnerAttention` 已经是模型里名正言顺的一等公民，前反向、FSDP、Checkpoint 全链路无缝跑通。
-
-## 提 PR 前，花 10 秒查这两张表
-
-### 不同场景怎么选 `Transform` 和 `@override`
-
-| 你想做的事 | 选哪个 | 一句话原因 |
+| 要验证什么 | 对照方法 | 异常时先检查哪里 |
 |---|---|---|
-| NPU 融合 RMSNorm / RoPE / SwiGLU / MLA / 融合 MoE | **`@override`**（放外部包） | 硬件专属、按需开关，上游零改动 |
-| 替换 Ascend 专用优化器、Loss 或 DataLoader | **`@override`** | Transform 只看 `model`，Override 扫整棵 `Trainer.Config` |
-| 接入 NPU 版 CP Attention（Ring / Ulysses） | **复用内置 `ContextParallelTransform`** | 继承 `CPInnerAttention` 塞进映射表就行，不用新写 Transform |
-| 要改全模型并行/训练契约，且需跟量化/LoRA 排先后顺序 | **自定义 `ModelConfigTransform`** | 只有 Transform 有依赖图排序与 `contribute_relations()` |
+| 确实换了算子 | 开关 Override 各跑一次，比较命中路径 | `--print-config` 在替换前退出。打开 `debug.print_config` 看运行时配置 |
+| 计算含义没变 | 同一权重、输入和上游梯度，比较输出、输入梯度和权重梯度 | 累加精度、归一化维度和 `eps` |
+| 两卡结果可还原 | 按原 token 顺序还原输出，与相同权重的单卡结果对照 | 注意力映射、序列顺序和本地输入布局 |
+| 旧断点还能恢复 | 用原实现保存，在融合版本加载，比较下一步结果 | 参数名、形状和存储布局 |
 
-### 四条 PR Review 红线
-
-| ❌ 会被打回的写法 | ✅ TorchTitan 做法 |
-|---|---|
-| 在上游 `torchtitan/models/` 里写 `if is_npu:` | 硬件代码放 `torchtitan_ascend`，用 `@override` 注入 |
-| `import torchtitan_ascend` 时自动检测 NPU 偷偷替换 | 必须通过 `override.imports` 或 `--override` 显式点名 |
-| 在 `model.build()` 之后遍历 `nn.Module` 做 monkey-patch | 前移到配置树阶段，用 `Transform` 或 `@override` 改图纸 |
-| Override 里手抄字段、漏 `exact=True` 或漏 `local_spmd=True` | 继承原 Config + `derive()` + `exact=True` + `local_spmd=True` |
-
-如果这篇文章把「改图纸再盖房子」这套直觉立住了，下一篇我们就可以顺着第 3 步往深里挖：图纸上反复提到的 `ShardingConfig` 到底怎么描述 TP、SP 和 EP，让 `Module._parallelize()` 彻底告别手写 `parallelize_llama3()`。
+这时再看开头的需求就很具体了。配方决定两卡怎么协作，外部包提供可选的归一化实现。想知道从命令行到构造函数之间还能改哪些字段，接着读[第 2 篇](/2026/12/29/torchtitan-02-config-and-recipes/)。

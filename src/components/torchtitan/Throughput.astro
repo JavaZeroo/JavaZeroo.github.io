@@ -1,0 +1,25 @@
+---
+/** 对比调整前后每秒每卡的物理位置与有效监督标签，横轴从零起，满刻度 10240。 */
+const runs = [
+  {name:'调整前', total:8192, valid:6144},
+  {name:'调整后', total:10240, valid:5120},
+];
+---
+<figure class="tt-rates" aria-label="装箱调整前后每秒每卡处理的位置数和有效标签数" data-no-zoom>
+  <strong>每秒每卡处理量（个/s）</strong>
+  {runs.map(({name,total,valid})=><div class="run">
+    <b>{name}</b>
+    <div class="bar" aria-hidden="true"><div style={`width:${total/10240*100}%`}><i style={`width:${valid/total*100}%`}></i></div></div>
+    <div class="numbers"><span>有效标签 {valid}（{valid/total*100}%）</span><span>全部位置 {total}</span></div>
+  </div>)}
+  <figcaption>两条横条使用同一刻度。紫色是有监督标签的位置，灰色是其余位置。调整后总量增长了 25%，有效标签吞吐却下降了约六分之一。</figcaption>
+</figure>
+<style>
+.tt-rates{font-size:.93rem;line-height:1.55;margin:1.7rem 0}
+.run{margin:.8rem 0}
+.bar{margin:.3rem 0}
+.bar>div{background:color-mix(in srgb,var(--text-2) 40%,transparent);border-radius:4px;overflow:hidden}
+.bar i{display:block;background:var(--accent);height:1.3rem}
+.numbers{display:flex;gap:.2rem 1rem;justify-content:space-between;flex-wrap:wrap;color:var(--text-2);font-variant-numeric:tabular-nums}
+.numbers span:first-child{color:var(--accent);font-weight:650}
+</style>

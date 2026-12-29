@@ -1,0 +1,88 @@
+---
+/**
+ * 固定 DP=CP=TP=2，切换通信轴和观察者，突出与该 rank 同组的进程。
+ * 掩码从低位到高位依次对应 TP、CP、DP，loss 组同时改变 DP 和 CP。
+ */
+const axes = [
+  { name: 'TP', mask: 1, purpose: '计算同一段 token 的不同特征' },
+  { name: 'CP', mask: 2, purpose: '分担同一个样本的不同位置' },
+  { name: 'DP', mask: 4, purpose: '处理不同的数据分片' },
+  { name: 'loss', mask: 6, purpose: '汇总 DP 和 CP 上的损失，保持 TP 坐标不变' },
+];
+---
+<figure class="tt-mesh" data-mesh-ranks data-no-zoom aria-label="八张卡的通信组交互图">
+  <div class="tt-axes" role="group" aria-label="选择通信组">
+    {axes.map(({ name, mask, purpose }) => (
+      <button type="button" data-mask={mask} data-purpose={purpose} aria-pressed={mask === 1}>{name}</button>
+    ))}
+  </div>
+  <div class="tt-ranks" role="group" aria-label="选择观察者所在的 rank">
+    {Array.from({ length: 8 }, (_, r) => (
+      <button type="button" data-rank={r} data-member={r < 2 ? 'yes' : 'no'} aria-pressed={r === 0}>
+        <b>rank {r}</b>
+        <span>DP {r >> 2}</span>
+        <span>CP {(r >> 1) % 2}</span>
+        <span>TP {r % 2}</span>
+      </button>
+    ))}
+  </div>
+  <div class="tt-members" aria-live="polite">
+    <b>TP 组 · rank 0、1</b>
+    <div>{axes[0].purpose}</div>
+  </div>
+  <figcaption>先选通信组，再点任意 rank。粗边框标出观察者，绿色底纹标出整组成员。</figcaption>
+</figure>
+<style>
+  .tt-mesh {
+    margin: 1.5rem 0;
+    border: 1px solid var(--border-2);
+    padding: clamp(.5rem, 2vw, 1.1rem);
+    background: var(--surface);
+    border-radius: 14px;
+    font-size: .9rem;
+    line-height: 1.6;
+    text-align: center;
+  }
+  .tt-axes, .tt-ranks { display: grid; grid-template-columns: repeat(4, 1fr); gap: .35rem; }
+  .tt-ranks { margin: .9rem 0; }
+  .tt-mesh button {
+    padding: .4rem .1rem;
+    border: 1px solid var(--border-2);
+    border-radius: .5rem;
+    cursor: pointer;
+    color: var(--text);
+    font: inherit;
+    background-color: var(--surface);
+  }
+  .tt-mesh button:hover { border-color: var(--cat-emerald); }
+  .tt-mesh button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .tt-mesh button[aria-pressed="true"] { box-shadow: inset 0 0 0 2px var(--cat-emerald); }
+  .tt-ranks button[data-member="yes"], .tt-axes button[aria-pressed="true"] {
+    background-color: color-mix(in srgb, var(--cat-emerald) 20%, transparent);
+    border-color: var(--cat-emerald);
+  }
+  .tt-mesh button span { display: block; color: var(--text-2); font-size: .82rem; }
+  .tt-mesh figcaption { margin: .75rem 0 0; color: var(--text-2); font-size: .83rem; }
+</style>
+<script>
+  document.querySelectorAll<HTMLElement>('[data-mesh-ranks]').forEach(mesh => {
+    const ranks = Array.from(mesh.querySelectorAll<HTMLButtonElement>('[data-rank]'));
+    const axes = Array.from(mesh.querySelectorAll<HTMLButtonElement>('[data-mask]'));
+    let observer = 0, axis = axes[0];
+    function update() {
+      const mask = Number(axis.dataset.mask);
+      const members: number[] = [];
+      axes.forEach(button => button.setAttribute('aria-pressed', String(button === axis)));
+      ranks.forEach((button, rank) => {
+        const member = ((rank ^ observer) & ~mask) === 0;
+        if (member) members.push(rank);
+        button.dataset.member = member ? 'yes' : 'no';
+        button.setAttribute('aria-pressed', String(rank === observer));
+      });
+      mesh.querySelector('.tt-members b')!.textContent = axis.textContent + ' 组 · rank ' + members.join('、');
+      mesh.querySelector('.tt-members div')!.textContent = axis.dataset.purpose!;
+    }
+    axes.forEach(button => button.addEventListener('click', () => { axis = button; update(); }));
+    ranks.forEach((button, rank) => button.addEventListener('click', () => { observer = rank; update(); }));
+  });
+</script>

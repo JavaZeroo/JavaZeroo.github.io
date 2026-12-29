@@ -1,0 +1,117 @@
+---
+title: "图文问答微调怎样接入 TorchTitan？从 SLAKE 配方看 SFT 与 LoRA"
+pubDate: 2026-12-29 10:24:00
+description: "沿着图像占位符、回答掩码、LoRA 分片和断点分类检查多模态微调，比较冻结视觉塔、训练视觉适配器与全量更新三种方案。"
+categories:
+  - "📝学习"
+tags:
+  - "TorchTitan"
+  - "训练系统"
+  - "软件设计"
+series: torchtitan
+part: "扩展实践"
+order: 24
+draft: false
+---
+
+import TitanMap from '../../components/torchtitan/TitanMap.astro';
+import TitanRLFlow from '../../components/torchtitan/TitanRLFlow.astro';
+import TitanLoraPath from '../../components/torchtitan/TitanLoraPath.astro';
+
+准备好图像、问题和标准答案，训练损失一路下降。重新加载断点后，模型的回答却变了。先查两份清单，一份列出哪些 token 参与损失，另一份列出哪些参数更新后需要保存。SLAKE 是一个医学视觉问答数据集。用 TorchTitan 为它编写的微调配方，可以把两份清单从头核一遍。
+
+<TitanMap current={24} />
+
+## SFT 先确定要学习哪些 token
+
+监督微调（Supervised Fine-Tuning，SFT）把标准回答作为下一词预测的目标。低秩适配（Low-Rank Adaptation，LoRA）决定训练时更新哪些参数。两者可以独立选择。例如给视觉编码器做全量微调，同时只给语言解码器加 LoRA，输入的问答样本仍然可以完全一样。
+
+以 [Muse Spark 的 SLAKE 配方](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan_recipes/sft/slake.py#L288-L349)为例。训练数据目录里放着 `train.json`、`validation.json` 和 `imgs/`。配方先保留 `q_lang == "en"` 的记录。每条记录里的图像路径和问题放进用户消息，标准答案放进助手消息，问题后还会附上要求模型用一个词或短语回答的指令。
+
+<TitanRLFlow steps={[
+  ["构造消息","用户发图和问题，助手给标准答案","最后一条消息必须来自助手。"],
+  ["渲染对话","生成 token 和逐位置损失掩码","聊天模板先给每张图留一个占位符，并标记哪些位置属于模型输出。"],
+  ["处理图像","把单个占位符展开成多处图像位置","视觉处理器给出所需位置数，展开时同步调整损失掩码。"],
+  ["对齐标签","输入去掉末尾，标签去掉开头","掩码也去掉开头，未选中的标签设为 IGNORE_INDEX。"],
+  ["打包样本","多个图文样本放入同一个微批","图像数据随序列传入模型，填充位置不参与损失。"]
+]} caption="从一条 SLAKE 记录到训练微批。检查掩码时要用展开图像后的长度，原始聊天模板里的下标已经变了。" />
+
+[MultiModalChatProcessor](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/components/data/multimodal/mm_datasets.py#L388-L481) 要求配好视觉处理器和多模态分词器。如果渲染器已经把图像自行展开，这条路径还会拒绝它，防止同一张图被处理两次。
+
+做个只看下标的简化例子。假定展开后有两个图像位置，接着是问题、助手标记、答案和结束符。假设模板只要求模型预测答案和结束符，移位后的五次预测如下。
+
+| 输入位置 | 图像 1 | 图像 2 | 问题 | 助手标记 | 答案 |
+| --- | --- | --- | --- | --- | --- |
+| 下一 token | 图像 2 | 问题 | 助手标记 | 答案 | 结束符 |
+| 计入损失 | 否 | 否 | 否 | 是 | 是 |
+
+最容易错的是倒数第二列。模型读到助手标记时，预测目标已经是答案。若错误地沿用输入位置的掩码，第一个答案 token 就得不到监督。实际模板由模型决定，Muse Spark 还会训练指向用户的消息头。换对话模板后，要用真实渲染结果重做这张表。
+
+### 一批能放多少张图
+
+[配方内记录的样本长度](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan_recipes/sft/slake.py#L66-L110)可以用来校验批次容量。以每个数据并行进程有 4096 个 token 的微批为例，Muse Spark 的英文样本最短 219 个 token，每条只有一张图。18 条最短样本占 3942 个位置，19 条要 4161 个，已经超出容量。因此整理微批的组件把图片数量上限设为 `4096 // 219 = 18`。换成 Muse Glimmer，格式变了，最短样本为 142 个 token，同样预算得到的上限是 28。
+
+这两个数字只适用于对应模板和数据集。换了图像分辨率或改成一条样本多张图，就要重新测量。验证集也有相似的约束。[验证配置](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan_recipes/sft/slake.py#L159-L207)按样本最多的进程所需的微批数确定总步数，其他进程可能循环读取。比较实验时应固定数据划分和验证设置。源码还标注了同一图像序列的重复图和相邻切片可能跨数据集出现，正式评估前要单独查重。
+
+## LoRA 在原有投影旁边增加两次小矩阵乘法
+
+看一个无偏置的正方形投影。输入与输出维度都是 4096，原权重 $W$ 就有 $4096^2=16\,777\,216$ 个参数。若希望保留预训练权重，只训练较小的增量，可以把增量写成两个矩阵的乘积 $BA$，让中间的维度 $r$ 远小于 4096。
+
+把输入写成列向量 $x$。在原输出 $Wx$ 上加上增量，再用配置里的 $\alpha$ 控制强度，[稠密投影的前向实现](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/common/lora.py#L47-L112)对应
+
+$$
+y=Wx+\frac{\alpha}{r}B(Ax).
+\tag{1}
+$$
+
+SLAKE 的三个变体都取 $r=8$、$\alpha=16$。把这两个数代入式（1），就得到下图的计算过程。
+
+<TitanLoraPath />
+
+在这个简化例子里，新增可训练参数有 `8 × 4096 + 4096 × 8 = 65,536` 个，相当于原权重参数量的 1/256。优化器只需为参与训练的参数维护状态。原权重仍要存储并参与前向计算，不能按同样比例估算整机显存或训练耗时。
+
+初始化时 A 用 Kaiming 均匀分布，B 全零，因此第一轮前向的增量为零。反向传播到 A 的梯度要经过 B，第一次反向时 A 的梯度为零也符合式（1）。检查实现时，可以先验证初始输出与基础投影相同，再用一个非零上游梯度检查 B，更新 B 后再观察 A。
+
+## 选择投影时，路径规则和分片方式都要对上
+
+[LoRATransform](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/config/transform/lora.py#L257-L395) 从配置树的叶子往根走。`target_modules` 接受完整路径以及用点分隔的路径后缀。`"wo"` 会命中支持的同名投影，`"*.wo"` 没有通配符含义。目标没匹配到时，代码会记录警告。参数有多少真的开启了 `requires_grad`，需要在构造后再核对。
+
+`trainable_modules` 按从模型根开始的配置路径保留整个子树，不做后缀匹配。若某投影既在这棵全量训练的子树里，又被列为 LoRA 目标，配置检查会拒绝它。两个位置共享同一个投影配置时也要作出一致选择。词嵌入和输出头共享权重时，单独给输出头加 LoRA 同样会被拒绝。
+
+加完适配器，怎样让[张量并行（TP）](/2026/12/29/torchtitan-05-mesh-tp-sp/)保持原有通信方式？把 $W$ 的形状写成“输出维度 × 输入维度”，对照[适配器的分片规则](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/common/lora.py#L111-L154)即可推导。
+
+| 原投影的切分维度 | A 的放置 | B 的放置 | 每张卡拿到什么 |
+| --- | --- | --- | --- |
+| 输出维度 | 复制 | 按输出维度切 | 完整的低秩中间向量，随后算出一部分输出 |
+| 输入维度 | 按输入维度切 | 复制 | 本地输入对应的部分贡献，沿用原投影的归约 |
+| 两端都复制 | 复制 | 复制 | 完整增量 |
+
+还有一种情况值得单独验证。在[混合专家（Mixture of Experts，MoE）](/2026/12/29/torchtitan-08-expert-parallel/)模型里，Dist-MoE 的融合计算会绕过子投影的前向函数。只替换子模块，计算可能用不到新增参数。[变换逻辑](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/config/transform/lora.py#L221-L256)会连同父模块一起处理，在执行融合运算时构造包含增量的有效权重。这个临时张量不能按原权重方式原地累积梯度，所以配方传入 `inplace_wgrad_accum=False`。多个专家的权重通过分组投影（GroupedLinear）一起计算时，这种投影要求 LoRA 秩是 8 的倍数。
+
+## 三种微调配方对应三种保存范围
+
+[Muse Spark 的入口函数](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan_recipes/sft/slake.py#L241-L349)共用一套数据处理逻辑。要做对照实验，只需在 `muse_spark_816b_a42b_slake_…_sft` 中选择相应变体。
+
+| 变体 | 视觉部分 | 解码器 |
+| --- | --- | --- |
+| `lora_decoder` | 冻结 | 指定投影加 LoRA |
+| `lora_vision_decoder` | 指定投影加 LoRA，图块嵌入仍冻结 | 指定投影加 LoRA |
+| `full_vision_lora_decoder` | 视觉编码器、适配层、投影层全量训练 | 指定投影加 LoRA |
+
+第三种配置把视觉参数交给单独的 AdamW 参数组，初始学习率为 $10^{-5}$，其余可训练参数用 $10^{-4}$。这是配方提供的实验起点。视觉部分开始全量更新后，断点也必须保存这些权重。
+
+训练断点需要记录优化器、学习率调度器和模型等状态。对于模型参数，可以按名称决定保存范围，让冻结部分始终从原始文件加载。[配方助手](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan_recipes/models/muse_spark.py#L719-L753)把 `lora.param_checkpoint_type` 注册为 `model_param_checkpoint_type_map`。按[断点管理器的参数分类](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/components/checkpointer/base.py#L346-L397)，可以直接检查每类参数的来源。
+
+| 参数类型 | 初次训练 | 写入训练断点 | 恢复训练 |
+| --- | --- | --- | --- |
+| BASE，冻结的预训练权重 | 读基础模型 | 跳过 | 再读同一基础模型 |
+| CHECKPOINT，全量训练的预训练权重 | 读基础模型 | 保存 | 读训练断点 |
+| NEW，新加的 A 和 B | 保留初始化值 | 保存 | 读训练断点 |
+
+如果分类器把可训练参数误放进 BASE，断点管理器会报错。另一个更隐蔽的错误是恢复时用了不同版本的基础模型。下面的检查可以把数据问题和权重问题分开。
+
+1. 固定一条图文样本，记录聊天模板、图像位置数、移位后参与损失的标签和基础权重版本。
+2. 沿用[上游 LoRA 单测](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/tests/unit_tests/cpu/models/common/test_lora.py#L102-L158)的做法，核对所有可训练参数名。确认全量训练视觉部分时，这份清单包含原有视觉参数。
+3. 更新一步后保存，在相同精度和评估模式下对固定样本记录 logits。用新进程恢复后，先核对输入数组和三类权重，再逐位置比较 logits。
+
+如果下一阶段要做 [SLAKE 强化学习](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan_recipes/rl/slake.py#L81-L113)，还要检查两端的适配器路径和模型版本。该配方只给指定注意力投影与输出门加 LoRA。视觉部分也经过训练的 SFT 断点，需要单独核对视觉权重怎么带过去。[权重同步篇](/2026/12/29/torchtitan-21-titanrl-sync/)讲过，生成端从自己的基础模型目录读取冻结参数，遗漏的视觉更新不会在后续采样时自动补齐。

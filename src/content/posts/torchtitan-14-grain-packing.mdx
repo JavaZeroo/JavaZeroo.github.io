@@ -1,0 +1,88 @@
+---
+title: "两个文档装进一个微批，TorchTitan 怎样避免把下一篇开头当作标签？"
+pubDate: 2026-12-29 10:14:00
+description: "从 JSONL 和 Grain 跟到 TokenizedTrainingMicrobatch，手算标签移位、位置重置、填充、MTP 有效计数，检查多模态输入和数据断点。"
+categories: ["📝学习"]
+tags: ["TorchTitan","训练系统","数据加载","多模态"]
+series: torchtitan
+part: "训练与诊断"
+order: 14
+draft: false
+---
+
+import TitanMap from '../../components/torchtitan/TitanMap.astro';
+import TracePath from '../../components/torchtitan/TracePath.astro';
+
+把两篇短文装进一个微批，第二篇的起始标记恰好跟在第一篇的末尾。模型会不会学着从上一篇的结尾预测下一篇的开头？只看连在一起的输入很难判断。还得展开标签、位置编号和填充标记。
+
+<TitanMap current={14} />
+
+## 先在各自的文档里配好输入和标签
+
+设分词器给文档 A 编出 `[1, 11, 12, 2]`，给文档 B 编出 `[1, 21, 2]`。这里假设 1 表示文档开始，2 表示文档结束。具体编号由分词器决定。[TextProcessor](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/components/data/text_datasets.py#L41-L65) 每次只处理一份样本。编码后去掉最后一个 token 得到输入，去掉第一个 token 得到标签。
+
+| 文档 | 输入 | 与输入逐位对应的标签 |
+|---|---|---|
+| A | `1, 11, 12` | `11, 12, 2` |
+| B | `1, 21` | `21, 2` |
+
+最后一个正文 token 12 已经配好了结束标签 2。若先拼接完整文档再整体错开一位，训练数据里就会多出一对 `2 → 1`。再往后修 attention mask（注意力掩码）也不能删除这对错误的监督信号。
+
+<TracePath label="两条 JSONL 记录如何变成一个训练微批" rows={[
+  ["数据源","IndexedJsonlSource → 两个字典","按文件索引取记录。流式数据源也可以接在同一个样本处理接口前面。"],
+  ["样本处理","SingleDatasetConfig → 两个 TextSequence","文本处理器先分词，再逐篇错位。预过滤看原始记录，后过滤可以丢掉处理结果为空的记录。"],
+  ["装箱","ConcatThenSplitPackingConfig → 一行","在保留输入和标签配对关系的前提下，按照容量切段或拼接文档。"],
+  ["组批","TextCollator → TokenizedTrainingMicrobatch","将各字段整理为张量，统计有效标签数和参与专家路由的位置数。"],
+  ["预取","GrainDataLoader → 数据迭代器","可选的微批均衡器先分配工作，预取线程再排队准备完成的微批。"]
+]} caption="Grain 是这里负责迭代、组批和预取的数据处理库。每一行的输出都能独立检查，适合定位丢样本的环节。" />
+
+要换自己的 JSONL 文件，先照[本地文件示例](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/components/data/README.md)把字段提取函数传给 `TextProcessor.Config(text_fn=...)`。先看处理完的一条记录，确认标题和正文之间有预期的分隔符，再开始混合多个数据集。否则统计到的 token 变化，很难分清来自分词、过滤还是混合比例。
+
+## 八个位置为什么只贡献五个标签
+
+让这两篇文档进入[按文档计数的拼接路径](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/components/data/packing.py#L134-L224)。设每个微批容纳 8 个位置，最大上下文长度也为 8，`max_num_documents=2`，每段无需额外对齐。即使还有文档 C，已经用满两个文档槽位，这一行也要停下来。
+
+| 字段 | 文档 A 的三个位置 | 文档 B 的两个位置 | 剩余三个位置 |
+|---|---|---|---|
+| `input` | 1, 11, 12 | 1, 21 | 0, 0, 0 |
+| `labels` | 11, 12, 2 | 21, 2 | 忽略，忽略，忽略 |
+| `positions` | 0, 1, 2 | 0, 1 | 0, 1, 2 |
+| `padding_mask` | 假，假，假 | 假，假 | 真，真，真 |
+
+第三列里位置编号重新从零开始。最后一列也有零，所以不能把每一个零都当作真实文档的开始。检查文档边界时，先用 `padding_mask` 排除填充，再看 `positions` 归零的位置。填充标记为真的位置没有真实输入，标签填入 `IGNORE_INDEX`，交叉熵会跳过它们。
+
+这里有两个独立的检查。**标签能否跨文档**取决于在哪里错位。**注意力能否看到上一个文档**取决于模型预处理如何使用这些边界以及所选注意力后端。接入新后端时，固定 B，改动 A，关闭随机扰动。在预期文档隔离的配置下，B 的输出应保持一致。只核对标签查不出这种信息泄漏。
+
+配置 `max_num_documents=None` 时，[构造函数](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/components/data/packing.py#L23-L82) 会换用 Grain 的拼接迭代器，并过滤未装满的输出。不能把刚才“满两篇就补齐”的结论套到这条分支。还有一种 `FirstFitPackingConfig`，会尝试把切好的文档段放入能容纳它们的行。比较不同策略时，记录有效 token 比例和被截断的文档数，单看每秒处理的物理位置数会高估收益。
+
+## 多预测一个 token，文档末尾就少一个可用位置
+
+[TextCollator](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/components/data/collators.py#L65-L106) 用两个条件分别计数。`loss_token_counts` 统计有效标签，`routing_token_counts` 统计非填充输入，供混合专家模型（MoE）将 token 分给不同专家时计算负载。普通文本例子里都是 5。对话微调时，提示词可以参与计算却不计入监督损失，两个计数就会分开。
+
+多 token 预测（MTP）还要为更远的预测目标单独计数。给主目标再加一层预测，沿着[移位逻辑](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/common/mtp.py)看上面的文档。
+
+| 预测目标 | A 中可用的标签 | B 中可用的标签 | 有效总数 |
+|---|---|---|---:|
+| 预测下一个 token | 11, 12, 2 | 21, 2 | 5 |
+| 再向后看一个 token | 12, 2 | 2 | 3 |
+
+A 的最后一个输入不能借用 B 的第一个标签，B 的末尾也不能借填充位置。两篇各少一个，得到 3。`loss_token_counts` 于是从单个数变成 `[5, 3]`。[第 3 篇](/2026/12/29/torchtitan-03-training-engine/)中训练器跨进程求和时保留了这个形状，损失函数才能给不同目标使用不同的分母。
+
+## 图像和文本在哪里对齐
+
+多模态样本还要把文本里的占位符与图像特征对应起来。[多模态组批代码](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/components/data/multimodal/mm_collator.py#L186-L354) 会分别整理图片和文本。开启多模态旋转位置编码（M-RoPE）且有相应视觉输入时，它在每个文档内定位图像或视频 token 的起点，根据视觉网格生成时间、高度和宽度三个轴上的位置坐标，放进 `model_kwargs` 交给模型。
+
+调试时可以做一组有区分度的输入。让 A 有两张不同尺寸的图，B 只有文本。检查第一张图结束后文本位置是否正确延续、第二张图是否用了自己的网格、B 的起点是否受 A 影响。若只用一张固定尺寸的图，很容易漏掉跨图和跨文档的错位。
+
+## 在一篇文档中间保存进度
+
+如果一行只剩 3 个位置，下一份文档有 6 对输入和标签，拼接器会先取前三对。此时上游迭代器已经交出了整份文档。只保存上游的当前位置，恢复时后三对会消失。
+
+<TracePath label="保存与恢复被一行切开的六对输入和标签" rows={[
+  ["取样前","保留父迭代器状态 S","从 S 取到含 6 对数据的文档。"],
+  ["写满一行","消费下标 0、1、2","记录 has_remainder=True、偏移量 3 和取样前的 S。"],
+  ["恢复","回到 S，重新取同一份文档","迭代器按保存的偏移定位到下标 3。"],
+  ["下一行","从下标 3、4、5 继续","用连续运行的下一批作参照，核对输入、标签、位置与填充标记。"]
+]} caption="这里保存了重新取得剩余数据的方法。要复现同一份文档，数据源、顺序和处理过程也要可复现。" />
+
+[GrainDataLoader.load_state_dict](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/components/data/loader.py#L208-L235) 还会检查版本、有效数据并行度和当前进程对应的状态。即使模型参数能重新分片，数据并行度改变也可能让这一步失败。完整的恢复流程见[第 16 篇](/2026/12/29/torchtitan-16-checkpoint/)。

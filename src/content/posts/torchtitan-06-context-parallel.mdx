@@ -1,0 +1,101 @@
+---
+title: "长上下文拆给多张卡，注意力怎么读历史？从 AllGatherKV 到 Ulysses"
+pubDate: 2026-12-29 10:06:00
+description: "用 8 个 token 跟踪 CP 的输入切分、因果掩码和两种通信方式，算清头数限制与 KV 复制条件，再看 MLA、变长文档和线性注意力怎样处理跨卡依赖。"
+categories: ["📝学习"]
+tags: ["TorchTitan", "训练系统", "上下文并行", "Attention"]
+series: torchtitan
+part: "模块与并行"
+order: 6
+draft: false
+---
+
+import TitanMap from '../../components/torchtitan/TitanMap.astro';
+import ParallelTrace from '../../components/torchtitan/ParallelTrace.astro';
+import CausalWork from '../../components/torchtitan/CausalWork.astro';
+
+把一篇长文从中间切开，两张卡各拿一半。第二张卡上的第一个 token 做因果注意力时，需要读到整篇文章的前半段。TorchTitan 可以把前半段的 key 和 value 送过来，也可以重新分配注意力头，让每张卡只负责几个头的完整文档。选哪条路，直接影响负载均衡和显存占用。
+
+<TitanMap current={6} />
+
+## 先把标签、位置和注意力掩码对齐
+
+从[第 1 篇扩展机制里的两卡示例](/2026/12/23/torchtitan-01-override-and-transform/)继续往下读。上下文并行（CP）需要知道每个 token 在原文的位置。即使两张卡各拿 4 个 token，第二张卡也不能把它们当成一篇从位置 0 开始的新文档。多篇短文拼在一起时，还要知道哪里不能跨文档读取。
+
+在 [Decoder.preprocess_inputs](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/common/decoder.py#L476-L572) 里，提供了 `positions` 时，框架先用完整的位置和填充信息构造注意力元数据。随后才做 CP 切分。假设输入按位置 0 到 7 排列，采用首尾配对的负载均衡，先看 rank 0 拿到的内容。
+
+<ParallelTrace label="首尾配对时训练输入和目标按同一张置换表切分" rows={[
+  {action:"全局位置 · 标记 i 的标签记作 Lᵢ", cells:["0　1　2　3　4　5　6　7"]},
+  {action:"生成全局置换，把首尾交给同一张卡", cells:["0　1　6　7　│　2　3　4　5"]},
+  {action:"各类注意力先按置换准备元数据，再切输入", cells:["rank 0 · 位置\n0　1　6　7","rank 1 · 位置\n2　3　4　5"]},
+  {action:"标签同步移动", cells:["rank 0\nL₀　L₁　L₆　L₇","rank 1\nL₂　L₃　L₄　L₅"]}
+]} caption="Lᵢ 表示原本就与输入位置 i 对齐的训练目标。若先切输入，再沿本地顺序平移出标签，位置 1 的下一个 token 就会被误认成位置 6。" />
+
+[shard_tensors](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/context_parallel.py#L346-L394) 按每个输入的分片声明找出序列维，检查这些张量位于同一设备，随后按需重排、切分。输入长度必须能被 CP 度整除。新加一个形状为 `[T, k]` 的逐 token 损失参数时，可以对照 [loss_kwarg_sharding](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/common/decoder_sharding.py#L123-L152)。它沿用标签的 token 切法，保留后面完整的 k 列。
+
+## 首尾配对为什么能缩短慢卡的工作量
+
+以单篇文档、因果注意力、允许看当前位置为例。位置 0 只看一个 key，位置 7 要看八个。若直接沿中间分开，前四行有 1 + 2 + 3 + 4 = 10 对有效位置，后四行却有 26 对。把长度相同的开头和结尾配给一张卡，两张卡就各有 18 对。
+
+<CausalWork />
+
+这张图只计算可见位置对数。硬件还要按块执行，部分块可能包含被掩掉的位置。实际耗时取决于块大小、文档长度和内核实现，不能从 26 降到 18 直接推算加速比。
+
+[HeadTailCPLoadBalancer](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/context_parallel.py#L83-L163) 要把序列均分成两倍于 CP 度的片段，所以要求长度能被 `2 × CP` 整除。对于包含多篇文档或特殊稀疏模式的 FlexAttention，另一种选择是按块分配工作量的 PTRR 负载均衡策略。它根据当前批次的 `BlockMask` 生成置换，这份掩码记录了哪些块需要计算。解码器找不到全注意力层时，会忽略负载均衡配置，改用连续切分。
+
+## AllGatherKV 让本地 query 访问所有 key 和 value
+
+先看普通多头注意力。用 Q、K、V 分别表示 query、key、value。为便于计算，假设没有[张量并行（TP）](/2026/12/29/torchtitan-05-mesh-tp-sp/)，8 个 token、4 个注意力头，每个头的宽度为 16，三种张量形状相同。下面的元素数只统计进入注意力的前向张量。
+
+<ParallelTrace label="两卡 AllGatherKV 与 Ulysses 在注意力计算前后的形状" rows={[
+  {action:"均从连续切分开始 · 形状依次为 token、头、头宽", cells:["AllGatherKV\n每卡 Q、K、V 各 [4, 4, 16]","Ulysses\n每卡 Q、K、V 各 [4, 4, 16]"]},
+  {action:"进入注意力内核前", cells:["收集 K、V\nQ 仍为 [4, 4, 16]\nK、V 各 [8, 4, 16]","按头交换 Q、K、V\n三者各 [8, 2, 16]"]},
+  {action:"完成注意力计算", cells:["本地 4 个位置的全部头\n[4, 4, 16]","全部 8 个位置的两个头\n[8, 2, 16]"]},
+  {action:"交还下一层", cells:["保持 [4, 4, 16]","反向交换布局\n恢复 [4, 4, 16]"]}
+]} caption="两条路径交给下一层的形状一致。左边把更多 K、V 留在每张卡上，右边需要在输出端再交换一次。" />
+
+左边的 [cp_all_gather_tensors](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/context_parallel.py#L53-L71) 沿 token 维收齐 K 和 V。每卡两份张量合起来从 2 × 4 × 4 × 16 = 512 个元素增至 2 × 8 × 4 × 16 = 1024 个。反向时，不同卡上的 Q 都可能对同一个 key 产生梯度，因此需要把各卡的贡献相加，再分回原来的分片。这里的 `reduce_dtype` 控制反向归约精度。
+
+收齐历史以后，关键是每个 query 究竟能读哪些位置。两类后端各有做法。
+
+- [AllGatherKVFlex](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/common/attention/cp_attention.py#L87-L201) 重建一份覆盖本地 Q 和全局 KV 的块掩码。若有置换，调用原掩码函数之前，会把两侧下标映回原始位置。全局 Q 长度还得能被 `CP × Q 块大小` 整除，所以 8 个 token 的手算例子不能直接套用到大块内核上。
+- [AllGatherKVVarlen](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/common/attention/cp_attention.py#L275-L433) 用累积长度描述变长文档的边界。首尾配对时，先用逆置换恢复 K、V 的时间顺序，再对本地头尾两段 Q 分别计算。每段都要把文档边界裁到对应的 Q 和 KV 范围内。这个实现要求因果窗口和自注意力。
+
+## Ulysses 把 token 分片换成头分片
+
+右边的 [UlyssesInnerAttention](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/common/attention/cp_attention.py#L474-L544) 为 Q、K、V 做 all-to-all。rank 0 把后两个头的前半段发给 rank 1，同时收取前两个头的后半段。这样 rank 0 就能独立处理前两个头的完整序列。再沿相反方向交换输出，恢复原本的 token 分片。
+
+在这个等头数例子里，每卡 K 和 V 合计仍是 512 个元素。这个数没计入收发缓冲区，也不代表实际显存峰值。普通 Ulysses 全注意力需要连续的 token 分片，配方里要把 `context_parallel_load_balancer` 设为 `None`。
+
+换成分组查询注意力（GQA）时，多个 query 头会共用一个 KV 头。KV 头不够分怎么办？看[配置校验](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/config/validation.py#L341-L381)，设 TP=2、CP=4，query 头数为 24，能被两者的乘积 8 整除。下面只讨论这段 Ulysses 校验。
+
+| 全局 KV 头数 | 每个 TP 分片的 KV 头数 | 后续处理 |
+| --- | --- | --- |
+| 8 | 4 | 每个 CP 进程分到 1 个头 |
+| 4 | 2 | 普通 `UlyssesInnerAttention` 把每个本地 KV 头复制成两份，再给 4 个进程分 |
+| 6 | 3 | 3 既不能被 4 平分，也无法等量复制成 4 份，校验失败 |
+
+允许复制的条件是 KV 头数能被 TP 度整除，并且 `TP × CP` 能被全局 KV 头数整除。这个例外只适用于 `UlyssesInnerAttention` 及其子类。换注意力实现时，还要检查投影层本身的分片要求。
+
+## MLA 和线性注意力需要另查跨卡数据
+
+多头潜在注意力（MLA）在展开 K、V 之前有一份压缩表示。投影层 `wkv_b` 把压缩向量展开为各头使用的特征，带旋转位置编码的那部分 key 则由各个头共享。[两种 MLA 实现](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/common/attention/cp_mla.py#L43-L142) 把投影放在不同位置，直接改变了要传输的张量。
+
+| 实现 | 跨卡数据 | 对投影 `wkv_b` 的影响 |
+| --- | --- | --- |
+| AllGatherKV MLA | 收齐压缩表示和共享 key | 每张卡对完整序列做展开投影，多做计算以减少通信 |
+| Ulysses MLA | Q 和已投影的 KV 合并后按头交换。没有头维的共享 key 单独收集 | 只投影本地 token，再交换结果 |
+
+所以 [ContextParallelTransform](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/config/transform/context_parallel.py#L50-L106) 替换 MLA 实现时还要更新 `wkv_b` 的输入布局。前者在 CP 轴上有完整副本，后者仍按 token 切开。
+
+混合模型还可能包含带递推状态的线性注意力。例如 Kimi 的线性注意力 [KDA（Kimi Delta Attention）](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/common/attention/cp_kda.py#L40-L154) 可以按头交换，也可以传递卷积历史和递推状态。它的 Ulysses 分支有自己的置换处理，会先恢复时间顺序再做递推。把普通全注意力的限制直接套给它，就会误判首尾配对能否使用。
+
+## 开启 CP 后先测一篇跨卡的文档
+
+先用一篇跨越分片边界的文档，再把相同长度的输入改成两篇文档。保持权重、目标和掩码语义一致，关闭随机失活，与 CP=1 的结果逐位置比较。若用首尾配对，要先把各卡输出拼起来，再按逆置换恢复顺序。
+
+- 只有后半段不一致，先查跨卡历史是否完整，以及掩码用的是全局还是本地下标。
+- 只在文档边界附近不一致，检查变长元数据。改变第一篇文档的内容，第二篇的结果应保持不变，前提是启用了文档隔离。
+- 前向匹配但梯度偏差大，分别比较 Q、K、V 梯度，再检查归约精度和复制的 KV 头。
+
+上游提供了[头数和负载均衡校验用例](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/tests/unit_tests/cpu/config/test_context_parallel_validation.py#L252-L304)以及[KV 头复制对照实验](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/tests/unit_tests/cpu/models/common/test_cp_attention.py#L1037-L1097)。接入新后端时，可以先复用这些输入，再用真实的跨卡通信核对上述边界。

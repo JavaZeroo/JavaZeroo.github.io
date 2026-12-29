@@ -1,0 +1,105 @@
+---
+title: "吞吐涨了，训练真的更快了吗？从 TorchTitan 日志追到时间线"
+pubDate: 2026-12-29 10:17:00
+description: "复算每卡吞吐和 MFU，区分数据等待、通信、验证与保存开销，配置 Kineto、显存快照和确定性重放。"
+categories: ["📝学习"]
+tags: ["TorchTitan","训练系统","性能分析","训练调试"]
+series: torchtitan
+part: "训练与诊断"
+order: 17
+draft: false
+---
+
+import TitanMap from '../../components/torchtitan/TitanMap.astro';
+import TracePath from '../../components/torchtitan/TracePath.astro';
+import Throughput from '../../components/torchtitan/Throughput.astro';
+
+两份日志里，每卡吞吐从 8192 涨到 10240 token/s，快了 25%。训练数据、机器和模型都没换，只调了[装箱策略](/2026/12/29/torchtitan-14-grain-packing/)，也就是把不同长度的文档拼进固定容量微批的方式。可以直接把这 25% 写进性能报告吗？
+
+<TitanMap current={17} />
+
+## 怎样从日志中的计数反算每卡吞吐
+
+[Trainer.microbatch_generator](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/trainer.py#L312-L340) 每次取到一个微批，就给计数器加上配置里的微批 token 预算。这里记的是处理了多少个位置。标签被屏蔽、末尾有填充，也可能算在里面。
+
+假设一个数据并行副本在两秒内处理了 65536 个位置。这个副本由 2 路张量并行（TP）、2 路流水线并行（PP）一起执行，上下文并行度（CP）为 1。按[并行上下文](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/parallelism_context.py#L778-L780)的定义，协作处理同一份数据的设备数是 `CP × TP × PP = 4`。
+
+[指标计算函数](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/observability/metrics.py#L172-L191) 把计数除以时间，再除以这 4 张卡，得到 `65536 ÷ 2 ÷ 4 = 8192`。如果有两份相同规模的数据并行副本，全局处理的位置数和卡数都翻倍，每卡吞吐保持不变。
+
+<Throughput />
+
+开头的例子是手算对照。真做实验时，取同一时间窗里所有数据并行副本的主目标有效标签总数，除以总卡数和耗时，另记一列有效标签吞吐。若标签稀疏是监督微调任务本身的要求，还要保持样本构成一致。只多保留几个标签就能“提速”的比较，改变了训练目标。
+
+## 日志里的 MFU 为什么会消失
+
+模型浮点运算利用率（MFU）比较模型在单位时间内完成的逻辑浮点运算量和设备理论峰值。假设计时窗口内每个数据副本估算了 1600 万亿次运算，仍用 4 张卡跑 2 秒，每卡每秒就是 `1600 ÷ 2 ÷ 4 = 200` 万亿次浮点运算，记为 200 TFLOP/s。若峰值为 800 TFLOP/s，MFU 为 25%。这几个数字只用于演算。
+
+这个比值依赖模型的运算量估算器。选择[激活重算](/2026/12/29/torchtitan-11-remat-and-loss/)时，硬件额外做了一部分工作，模型的逻辑工作量却未必改变。因此要把 MFU 与设备活动时间分开看。源码还有两个明确条件，启用量化或不知道设备峰值时，计算函数不返回 `mfu_percent`。此时日志显示 `N/A`，仍能比较同一模型下的吞吐、每步耗时和显存。
+
+| 日志项 | 计算方法 | 下一项要核对的证据 |
+|---|---|---|
+| `time_metrics/end_to_end(s)` | 整个日志窗口耗时除以更新步数 | 是否含首次编译、验证或保存 |
+| `time_metrics/data_loading(s)` | 每次从迭代器取微批的平均耗时 | 一步究竟取了多少个微批 |
+| `time_metrics/data_loading(%)` | 窗口内取数耗时之和除以总时间 | CPU 等待是否真的让设备空闲 |
+| `memory/max_active(GiB)` | 活跃内存峰值 | 哪组张量仍在使用 |
+| `memory/max_reserved(GiB)` | 分配器保留的内存峰值 | 是否有未复用的缓存块 |
+
+[MetricsProcessor](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/observability/metrics.py#L580-L691) 把指标异步拷回主机，记录窗口结束事件，再由 `flush()` 输出。不要拿相邻两行打印时间相减代替设备计时。若日志说取数平均 5 毫秒，每步取四个微批，这一步就花了约 20 毫秒取数。设备可能还在执行上一批工作，要看时间线才能知道这 20 毫秒里有多少真正拖慢了训练。
+
+## 只录一段能回答问题的时间线
+
+先用[上游小模型配方](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan_recipes/tests/models/llama3.py#L58-L111) 验证采集程序。它默认只跑十步，使用测试数据。把下面的函数放入源码根目录下的 `inspect_run.py`，在已安装训练依赖、支持该注意力后端的 GPU 环境中运行。
+
+```python
+from torchtitan_recipes.tests.models.llama3 import llama3_debugmodel
+from torchtitan.observability.profiler import KinetoTraceProfiler
+
+def trace_demo():
+    cfg = llama3_debugmodel()
+    cfg.profiler.trace = KinetoTraceProfiler.Config(
+        freq=8, warmup=2, active=3, repeat=1
+    )
+    return cfg
+```
+
+```bash
+NGPU=1 MODULE=inspect_run CONFIG=trace_demo ./run_train.sh
+```
+
+[采集调度](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/observability/profiler.py#L99-L194) 用周期减去预热和记录步数得到等待步数。这里是 `8 − 2 − 3 = 3`。`repeat=1` 表示只采一个周期。单卡能检查采集文件和算子名称，判断多卡通信仍需换回真实并行配置。
+
+<TracePath label="八步采集周期里哪三步进入分析文件" rows={[
+  ["前 3 步","等待","留给初始化和早期执行。若真实模型编译更久，就延长等待期。"],
+  ["接着 2 步","采集器预热","让采集器完成启动工作，这两步不计入正式样本。"],
+  ["最后 3 步","记录并导出","每个进程分别写出追踪文件。按相同的训练步对齐各进程，再比较时间线。"]
+]} caption="采集器的预热和学习率预热是两件独立的事。固定三个记录步只是演示，周期性问题要覆盖目标事件。" />
+
+打开 trace 后，先找关键计算之间的空白，再沿前一个依赖找原因。
+
+- 所有卡同时出现空白，CPU 正卡在 `fetching_batch`，先看预取队列和样本处理。用相同形状的预制微批做一次对照，检查空白是否缩短。
+- 大多数卡在同一次集合通信里等待，只有一张卡较晚到达，向前看那张卡上的专家负载或流水线阶段。最慢的通信条可能来自最早到达的卡。
+- 每次保存之后才出现空白，把 `maybe_wait_for_staging` 与[前一轮检查点暂存](/2026/12/29/torchtitan-16-checkpoint/)放在一起看，检查从设备复制到主机的过程是否结束。若只在第一步发生，先排查编译、优化器状态初次分配和图捕获。
+
+若问题是显存不足，可以单独配置 `MemorySnapshotProfiler.Config(freq=3)` 并赋给 `cfg.profiler.memory_snapshot`。对比正常快照和异常退出时的分配记录，先判断增长发生在前向、反向还是更新。上游[采集指南](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/observability/README.md)也介绍了 `CuspyTraceProfiler`。其中 Cuspy 是利用 NVIDIA CUPTI 接口采集 CUDA 活动的工具，可以额外采集显存带宽等设备指标。性能报告需再跑一份关闭采集的对照，避免把工具开销算进优化收益。
+
+## 验证和重放分别排查哪类异常
+
+验证损失突然波动，先查数据。[Validator](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/components/validator.py) 在配置启用时通常会在第 1 步和频率的整数倍执行。启用验证图捕获时，捕获完成前可能每步都验证。它累计损失之和与全局有效标签数，最后相除。一个批次也取不到，检查验证集容量和装箱方式。能取到批次却没有有效标签，检查标签掩码。
+
+如果同一个输入偶尔算出不同结果，可以单独开一轮静默数据错误（SDC）检查。下面的配置检查首次启动或从断点恢复后的第一步。在配方返回前加入这些设置。
+
+```python
+from torchtitan.observability.sdc_replayer import SDCReplayer
+
+cfg.debug.deterministic = True
+cfg.debug.deterministic_warn_only = False
+cfg.sdc_replayer = SDCReplayer.Config(num_steps=1, num_replays=1)
+```
+
+<TracePath label="启动或恢复后的第一步如何做确定性重放" rows={[
+  ["参考执行","完整运行一次前反向","覆盖本步的全部累积组和流水线微批，记录损失、梯度、注册的缓冲区和随机数状态等信息。"],
+  ["重放","恢复入口状态，再运行一次","比较两次执行。若结果一致，保留最后一次执行产生的状态，不把两次梯度加起来。"],
+  ["决定是否更新","出现差异就报告 SDCReplayMismatch","在梯度裁剪和参数更新前报错，先读首个差异项和来源进程。"]
+]} caption="这里检查一步、重放一次，因此要做两次前反向。每次从断点重启都会重新开始计数。" />
+
+[重放说明](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/observability/SILENT_DATA_CORRUPTION.md)特别提醒，自定义层跨微批累积的张量要登记为模块缓冲区。若只放在普通属性里，第二次执行可能在旧值上继续累加。一次不一致不能直接归因于硬件，一次一致也不能证明算法完全正确。确认执行可复现后，再用独立参考实现核对数值。

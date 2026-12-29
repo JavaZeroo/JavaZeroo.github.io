@@ -1,0 +1,59 @@
+---
+/**
+ * 从上往下追踪张量或任务。rows 的每行给出动作及完成后各分片的内容，
+ * 同一列对应同一个 rank 或同一条执行路径。label 用于读屏，caption 给出读图结论。
+ */
+interface Props {
+  label: string;
+  rows: { action: string; cells: string[] }[];
+  caption: string;
+}
+const { label, rows, caption } = Astro.props;
+---
+<figure class="tt-trace" aria-label={label}>
+  {rows.map(({ action, cells }, i) => (
+    <div class="tt-hop">
+      <div class="tt-action"><span aria-hidden="true">{i === 0 ? '●' : '↓'}</span>{action}</div>
+      <div class="tt-pieces">
+        {cells.map(cell => <div class="tt-piece">{cell}</div>)}
+      </div>
+    </div>
+  ))}
+  <figcaption>{caption}</figcaption>
+</figure>
+<style>
+  .tt-trace {
+    margin: 1.6rem 0;
+    padding: 1rem clamp(.6rem, 3vw, 1.4rem);
+    border: 1px solid var(--border-2);
+    border-radius: 14px;
+    color: var(--text);
+    background: var(--surface);
+    text-align: center;
+    line-height: 1.55;
+  }
+  .tt-action {
+    font-size: .87rem;
+    color: var(--text-2);
+    padding: .42rem .15rem;
+    overflow-wrap: anywhere;
+  }
+  .tt-action span { color: var(--cat-emerald); font-weight: bold; margin-right: .45em; }
+  .tt-pieces { display: flex; gap: .45rem; }
+  .tt-piece {
+    --tone: var(--cat-indigo);
+    flex: 1 1 0;
+    min-width: 0;
+    overflow-wrap: anywhere;
+    white-space: pre-line;
+    background: color-mix(in srgb, var(--tone) 9%, transparent);
+    border: 1px solid color-mix(in srgb, var(--tone) 40%, transparent);
+    border-radius: 8px;
+    padding: .48rem .22rem;
+    font-size: clamp(.81rem, 2.3vw, .96rem);
+    font-variant-numeric: tabular-nums;
+  }
+  .tt-piece:nth-child(2) { --tone: var(--cat-emerald); }
+  .tt-piece:only-child { --tone: var(--cat-cyan); }
+  .tt-trace figcaption { margin: .9rem 0 0; color: var(--text-2); font-size: .85rem; }
+</style>

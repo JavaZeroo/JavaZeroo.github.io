@@ -1,0 +1,109 @@
+---
+title: "TitanRL 为什么分开训练和采样？从六卡配方看懂异步调度"
+pubDate: 2026-12-29 10:18:00
+description: "从 Qwen3 的人名排序任务出发，拆解 Controller、Rollouter 和两套并行配置，再用六个提示组演示异步队列怎样限制旧样本。"
+categories:
+  - "📝学习"
+tags:
+  - "TorchTitan"
+  - "TitanRL"
+  - "强化学习"
+series: torchtitan
+part: "TitanRL"
+order: 18
+draft: false
+---
+
+import TitanMap from '../../components/torchtitan/TitanMap.astro';
+import TitanRLFlow from '../../components/torchtitan/TitanRLFlow.astro';
+import TitanRLFifo from '../../components/torchtitan/TitanRLFifo.astro';
+
+跑 TitanRL 的人名排序任务，模型只有 0.6B，示例却用了六张 GPU。训练占两张，另外四张忙着让同一个模型反复回答。一旦有个回答迟迟不结束，训练该等它吗？沿着一条提示走一圈，就能看清这六张卡怎样配合，以及谁决定等待多久。
+
+<TitanMap current={18} />
+
+## 一次训练要跑两份模型
+
+打开 [Qwen3 的排序配方](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan_recipes/rl/alphabet_sort.py#L117-L180)，找到 `rl_grpo_qwen3_0_6b_varlen`。函数名里的 varlen 指变长注意力，GRPO 指组相对策略优化（Group Relative Policy Optimization）。这里的策略（policy）就是模型面对一段输入时，给下一个 token 分配的概率。生成端从这个分布里采样，训练端根据回答得分调整参数。把模型和环境从开始到结束的一次交互叫作一条 **rollout（采样轨迹）**。一条轨迹可能包含多轮对话。
+
+GRPO 需要同题比较，所以这份配方让模型对同一题给出 8 份回答，合起来称为一个提示组。每条轨迹的分数减去组内均值，得到这份配方使用的**优势值**。例如一条轨迹得 0.9 分，组内均值为 0.6，它的优势值就是 0.3。采样管理器（Rollouter）分派题目，采样工作进程（Rollout Worker）负责具体交互与评分，打包器（Batch Builder）把可用于训练的结果整理成批次。
+
+<TitanRLFlow steps={[
+  ["Rollouter","同一道题采样 8 次","每条轨迹独立推进环境，发起一轮或多轮生成请求。"],
+  ["Generator","4 卡，张量并行度为 4","从当前策略采样，返回回答的 token 和对应的对数概率。"],
+  ["Rollout Worker","给每条轨迹打分","同题的回答放在一起比较，得到各自的优势值。"],
+  ["Batch Builder","凑齐 8 个可训练的提示组","把留下来的轨迹整理成训练用的微批次。"],
+  ["Trainer","2 卡，张量并行度为 2","用训练引擎更新参数，发布新版本权重。"],
+  ["Generator","加载新权重","全部生成器完成加载后，控制器才为这批训练释放名额。"]
+]} caption="一轮策略更新的数据流。生成请求可以交错执行，图中按一组样本经过各组件的顺序排列。" />
+
+六张卡分属两套设备网格。张量并行（TP）让多张卡分担一次模型计算，因此生成端的四张卡合起来是一份模型副本。训练端还要做反向传播并更新优化器，两端耗时可以分别测量。加生成卡前，先看训练端到底有多少时间在等新样本。
+
+为什么能共用模型实现？[build_rl_model_configs](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan_recipes/rl/model_configs.py#L23-L64) 调两次同一个构造函数，模型规格都传 `"0.6B"`。训练端传自己的并行配置，生成端先用 `to_training()` 转成构造函数能读的格式。两份配置各自产生分片方案。默认还会让输出层用 FP32 输出 logits（归一化前的分数），对混合专家模型则关闭训练中动态调整专家负载的机制，减少两端打分出现偏差的机会。
+
+[Controller.Config](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/controller/controller.py#L438-L490) 检查两棵模型配置树的根节点类型是否相同。它无法仅凭类型判断词表、层数和权重形状是否一致。给模型加一层时，最好从公共构造函数改起。只给生成端换实现时，可以单独对 `config.generator` 做 Transform，改写这一侧的配置树。使用 Override 指定组件替换范围时，注意区分 `trainer.model` 和 `generator.model` 两条路径。两种扩展机制见[第一篇](/2026/12/23/torchtitan-01-override-and-transform/)。
+
+## 任务规则和进程调度分开写
+
+假设第一轮要求按名字给 Ana 和 Marc 排序，第二轮再加入 Bob，并给新增的人名做标记。模型第一轮答错了，第二轮还出题吗？
+
+[AlphabetSortEnv.step](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/examples/alphabet_sort/env.py) 只看有没有剩下的名单。即使第一轮排序颠倒，环境照样发下一轮问题。渲染器负责把消息转换为模型使用的格式。等交互结束，[RewardAlphabetSort](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/examples/alphabet_sort/rubric.py) 再从每轮回答中提取最后一个符合要求的标签块，把每行转成小写，比较拼接后字符串的相似度。
+
+| 假设任务共两轮 | 第一轮得分 | 第二轮得分 | 整条轨迹的奖励 |
+| --- | --- | --- | --- |
+| 两轮全对 | 1 | 1 | 1 |
+| 第一轮全对，第二轮缺失 | 1 | 0 | 0.5 |
+| 第一轮全对，第二轮相似度为 0.5 | 1 | 0.5 的四次方 | 0.53125 |
+
+默认相似度要取四次方，部分正确的答案得分下降很快。最后除以**预期轮数**，提前退出也会损失分数。想改成逐轮判断，答错就停，改环境的 `step`。想放宽评分，改 `RewardAlphabetSort.Config.similarity_power`。这两项改动都可以在固定回答上单测。
+
+运行时，[入口函数](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/train.py#L48-L76) 从配方建出 `Controller`，依次调用 `setup_async()` 和 `run()`，最后用 `close()` 清理资源。默认的 [Monarch 适配层](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/actors/monarch/README.md) 把服务放到不同进程，负责跨进程调用。训练端依然复用 TorchTitan 的 `TrainingEngine`。自定义评分函数只依赖轨迹和题目，就能在不启动整个集群的情况下复现得分。
+
+## 32 个活动名额如何限制采样速度
+
+回到最初的问题。每步需要 8 个提示组，每组采样 8 条轨迹。没有过滤时，一次更新就有 64 条轨迹。为什么监控里同时进行的采样还能更多？
+
+[AsyncLoopConfig](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/controller/controller.py#L234-L319) 用 `target_offpolicy_steps` 控制提前准备多少批。它默认是 3。算上正在训练的一批，一共有 `(3 + 1) × 8 = 32` 个组的名额，最多对应 256 条训练轨迹。这个上限包含已完成、等着打包和正在训练的组，实际同时解码的请求会少得多。
+
+[工作缓冲区](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/controller/work_buffer.py#L55-L87) 对一个组记两件事。第一件是工作状态，第二件是它占用的名额。
+
+| 操作 | 组在缓冲区里的状态 | 是否占用名额 |
+| --- | --- | --- |
+| 读入题目 | WAITING，等待采样 | 是 |
+| 采样任务领取题目 | CLAIMED，正在处理 | 是 |
+| 得到结果 | FINALIZED，等待取走 | 是 |
+| 打包器取走可训练的组 | 条目已经移除 | 是 |
+| 训练完成，生成端加载新权重 | 已移除 | 否 |
+
+如果同组 8 份回答得分全部相同，优势值就全是零，框架默认会过滤这一组。遇到这种无法用于训练的组，[打包循环](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/controller/controller.py#L1416-L1455) 会提前归还一个名额，再补一组。对于正常的组，如果在取走时就放行下一批，新题可能还会用旧权重采样。延迟归还让训练进度直接限制数据读入速度。把目标设为 0，缓冲区刚好只装得下一批，下一批自然要等权重更新。
+
+## 慢组能被后来者超过几次
+
+采样使用的策略和训练当前使用的策略相差几个更新步骤，就是这里关心的**策略版本差**。目标设成 3 并不能保证所有样本的版本差都小于等于 3。默认的 `take_finalized()` 从所有已完成的组里取编号最小的组。只要有新组不断完成，就可能反复跳过某个慢组。
+
+换一组小数字来推演。每步收 3 组，目标设为 1，共 6 个名额。设置 `windowed_fifo_batches=1` 后，每次只能从最老的剩余组开始，向后看连续 3 个编号。切换下图的选项，观察第 5 组能否被取走。
+
+<TitanRLFifo />
+
+第 3 组能补齐第一批，和 0、1 一起送去训练。第 4 组还能先进入第二批。但最早的第 2 组没有完成，窗口就停在 2 到 4。此时第 5 组已经算完也要等。窗口限制的是**组编号的范围**，中间已经被取走的编号仍算在内。
+
+按[窗口设计说明](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/controller/WINDOWED_FIFO.md)计算最坏情况，某组入场时前面最多有 5 组，因为 6 个名额中它自己占一个。等它成为最老的组时，宽度为 3 的窗口也包含它自己，所以后来最多又有 2 组能超过它。合计 7 组，每步用掉 3 组，最多能先完成两步更新。回到默认每步 8 组的配方，若额外开启一批宽的窗口，要先从 32 个名额和 8 个窗口位置里各扣掉自己一次。先完成的整批数最多为 `((32 - 1) + (8 - 1)) // 8 = 4`，也就是 4 步。窗口越小，训练端为慢组空等的机会就越多。
+
+## 用同一份配方区分采样慢和等待权重
+
+先在[上游指定的 RL 环境](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/README.md#quick-start)里做一个只构造配置的检查。它不启动采样，也不需要先下载权重。
+
+```python
+from torchtitan_recipes.rl.alphabet_sort import rl_grpo_qwen3_0_6b_varlen
+
+loop = rl_grpo_qwen3_0_6b_varlen().async_loop
+assert loop.max_active_rollout_groups == 32
+assert loop.max_rollouts_in_flight == 256
+assert loop.max_offpolicy_steps is None
+loop.windowed_fifo_batches = 1
+assert (loop.window_size, loop.max_offpolicy_steps) == (8, 4)
+```
+
+真正启动时，先固定模型、提示组数和卡数。把目标改成 0 记录同步基线，再改回 3，最后只加一批宽的窗口。对照每步等待训练批的时间、`train_batch/pct_samples_over_target_age` 和 `generator_pull_model_state_dict` 这段追踪记录。等待时间长且已完成组很少，先检查生成请求。已完成组很多却凑不齐一批，就看窗口前端有没有慢组，以及过滤掉了多少组。若新题都在等名额，检查[所有生成器的权重加载](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/controller/controller.py#L1671-L1700)是否结束。
+
+[下一篇](/2026/12/29/torchtitan-19-titanrl-generation/)跟着一条生成请求走到推理引擎，看看多轮对话怎样复用缓存，同一组答案的概率又怎样带回训练端。

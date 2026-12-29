@@ -1,0 +1,38 @@
+---
+/** TorchFT 逐步同步时的拓扑。两组各管四张卡，同列进程持有同一逻辑分片。 */
+---
+<figure class="tt-ft-mesh">
+  <svg role="img" aria-label="TorchFT 两个副本组的四对同位置分片" viewBox="0 0 396 252" style="min-width:0">
+    <g text-anchor="middle">
+      <rect x="97" y="5" width="202" height="33" rx="7" fill="var(--bg-2)" stroke="var(--border-2)"/>
+      <text x="198" y="26">Lighthouse · 协调参与组</text>
+      <path d="M97 22 H37 V62 M299 22 H360 V48 H7 V203 H13" fill="none" stroke="var(--text-2)" stroke-width="1.3" stroke-dasharray="4 3"/>
+      {[0,1].map(k => (
+        <g transform={`translate(0 ${62+k*116})`}>
+          <rect x="14" y="0" width="378" height="55" rx="8" fill={k?'var(--cat-indigo)':'var(--cat-emerald)'} stroke={k?'var(--cat-indigo)':'var(--cat-emerald)'} fill-opacity=".09"/>
+          <text x="57" y="23">副本组 {k}</text>
+          <text x="57" y="42">4 卡分片</text>
+          {[0,1,2,3].map(i => (
+            <g transform={`translate(${99+73*i} 8)`}>
+              <rect width="63" height="39" rx="5" fill="var(--surface)" stroke="var(--border-2)"/>
+              <text x="31" y="16">分片 {i}</text>
+              <text x="31" y="32" font-size="12">GPU {4*k+i}</text>
+            </g>
+          ))}
+        </g>
+      ))}
+      <text x="57" y="142">组间</text>
+      <text x="57" y="160">平均梯度</text>
+      {[0,1,2,3].map(i => (
+        <path d={`M${130+73*i} 123 l-5 6 m5 -6 l5 6 m-5 -6 v49 l-5 -6 m5 6 l5 -6`} stroke="var(--cat-emerald)" stroke-width="1.8" fill="none"/>
+      ))}
+    </g>
+  </svg>
+  <figcaption>两组都在线且采用逐步同步时，同一列处理同一个逻辑分片。虚线表示协调关系，双向箭头表示跨组归约。</figcaption>
+</figure>
+<style>
+  .tt-ft-mesh { border:1px solid var(--border); border-radius:var(--r); background:var(--surface); padding:.8rem; }
+  .tt-ft-mesh svg { width:100%; max-width:540px; display:block; margin:auto; font:14px var(--font-sans); }
+  .tt-ft-mesh text { fill:var(--text); }
+  .tt-ft-mesh figcaption { color:var(--text-2); margin-top:.8rem; font-size:.88rem; text-align:center; }
+</style>

@@ -1,0 +1,112 @@
+---
+title: "TorchTitan 里的两套 FlexShard 怎样管理分片和优化器计算"
+description: "用四卡 MoE 追踪 FlexShardConfig 怎样分桶、初始化和裁剪梯度，再用两卡矩阵拆解 DistMuon 的临时计算布局，附上游逐位对齐测试。"
+pubDate: 2026-12-29 10:10:00
+categories: ["📝学习"]
+tags: ["TorchTitan", "训练系统", "性能优化"]
+series: torchtitan
+part: "显存与性能"
+order: 10
+draft: false
+---
+
+import TitanMap from '../../components/torchtitan/TitanMap.astro';
+import PerfLanes from '../../components/torchtitan/PerfLanes.astro';
+import PerfBars from '../../components/torchtitan/PerfBars.astro';
+
+搜 `FlexShard` 会碰到一个矛盾。一个目录说 DistMuon 是 FlexShard 的首个使用者，另一个文件却在配置校验里明确拒绝 `DistMuon`。两处代码都在 [TorchTitan 55ef5a1](https://github.com/pytorch/torchtitan/tree/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/) 里。判断该读哪一处，先看你想搬动的是前向要用的权重，还是优化器更新时要用的矩阵。
+
+<TitanMap current={10} />
+
+<PerfLanes label="沿着一次训练更新找 FlexShard 的入口" columns={["分配存储","前向和反向","优化器更新"]}
+  lanes={[["模型存储分片","本地张量分片","+按桶收集权重","在分片上更新"],["优化器重分片","DTensor 分片","由 FSDP2 管理","+按矩阵重排再送回"]]}
+  caption="绿色标出两套实现各自介入的阶段。左列入口是 FlexShardConfig，右列以 FSDP2 搭配 DistMuon 为例，用 ComputeLayout 指定布局。该版本不允许把两列的入口同时打开。" />
+
+## 切换模型存储后端前的两道检查
+
+第一条路径是 [FlexShardConfig](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/storage_sharding/flex_shard.py#L74-L247)。它把上一节的 [Decoder 存储分组](/2026/12/29/torchtitan-09-fsdp-storage/) 交给外部库 [meta-pytorch/flex_shard](https://github.com/meta-pytorch/flex_shard/tree/d6bb54635b00c55a271d60f45bff7ebef7a03bc4)。下面重现上游测试用到的四卡拓扑。代码只构造并行配置，模型配方还得用这份配置生成分片计划。
+
+```python
+from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.storage_sharding import FlexShardConfig
+
+parallelism = ParallelismConfig(
+    data_parallel_shard_degree=4,
+    expert_parallel_degree=2,
+    storage_sharding=FlexShardConfig(reshard_after_forward="default"),
+)
+```
+
+**EP 的两路来自这四张卡内部。** 普通权重沿 `dp_shard` 分四份。路由专家先按专家并行（EP）分两组，每组内部还有 `edp_shard = 4 ÷ 2 = 2` 路可以切分。
+
+只替换这个字段，完整的训练配方可能在初始化前就报错。先读报错里的字段名，对照下面两处检查。限制仅适用于本篇锁定的版本。
+
+| 检查入口 | 会拒绝哪些组合 | 需要这些限制的原因 |
+| --- | --- | --- |
+| `validate_model` 的拓扑和通信检查 | 副本并行、张量并行（TP）、上下文并行（CP）、流水线并行（PP） 任一并行度不为 1，或开启 CPU 卸载、对称内存、当前流收集、延迟梯度归约 | 适配层只给每个桶指定一个一维分片组，且缺少部分 FSDP2 调度接口 |
+| `validate_model` 的模型检查 | 改写了 `Decoder._apply_fsdp`、要求参数保留独立精度、依赖特定 `reset_parameters` 初始化、[MXFP8 或 NVFP4 低精度权重](/2026/12/29/torchtitan-13-low-precision/)、[SPMD 分布式布局检查](/2026/12/29/torchtitan-04-module-and-sharding/)、设备支持且启用了图捕获 | 可能绕过分桶入口、丢失专用通信逻辑，或在每张卡上重复初始化 |
+| `validate_trainer` | 分块损失、非空 checkpointer、参数指数移动平均（EMA）、DistMuon、自定义梯度裁剪器、标准 `Trainer` 以外的训练器 | 这些调用方可能把本地分片误认成完整参数，或要求 DTensor 接口 |
+
+因此要先做无断点的短程对齐实验。设备支持图捕获时，设置 `training.disable_accelerator_graphs=True`。如果必须恢复训练，或要把权重发布给 TitanRL 的生成端，这版校验就会挡住这条路径。把校验删掉尤其危险，普通本地张量的形状完全可能合法，却只含整块权重的一角。
+
+## 一层 MoE 怎样变成两个通信桶
+
+这里的桶（bucket）指共同发起收集与梯度归约的一批参数。[apply_to_decoder](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/storage_sharding/flex_shard.py#L248-L389) 先从 `decoder_storage_sharding_units` 取出嵌入层、输出层和各个 block。没有 EP 时，每个这样的单元对应一个 `BucketSpec`。单元之外还有参数时，再给它们建根桶。
+
+开启 EP 后，选择依据是每个参数在 `state_shardings` 中声明的布局。带 `ep` 轴的参数进入专家桶，其余进入稠密桶。代码用参数全名把两个集合交给库。假设这一层有八个专家，专家权重的第 0 维对应专家编号。
+
+<PerfLanes label="四卡 MoE 中每张卡究竟存什么" columns={["切分前","先按 EP 分配","再做存储切分","计算前收齐"]}
+  lanes={[["稠密桶","一块注意力权重","-不按专家切","+四卡各存四分之一","完整注意力权重"],["专家桶中的路由权重","8 个专家","每组负责 4 个","+组内每卡存 2 个","本组的 4 个专家"]]}
+  caption="假定专家数量足够，按专家维均匀切分。稠密桶的收集跨四卡，专家桶只在同一个 EP 坐标的两张卡间收集。" />
+
+`BucketSpec` 还带上混合精度策略、分片维度、前向后的释放策略和 `gradient_divide_factor=1.0`。`fsdp2_compatible=True` 要求桶内通信与对应 FSDP2 分组兼容，便于从相同权重对齐数值。但整个训练步骤的通信次数和显存曲线仍可能不同。
+
+- 未共享的纯嵌入权重在 FSDP2 里可以跳过反向收集，当前 FlexShard 仍会收集。
+- 专家桶的钩子可以挂在路由专家子模块上。需要重新分片时，专家算完就能释放完整副本。FSDP2 的对应分组会等整个 block 结束。
+- [_configure_prefetch](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/storage_sharding/flex_shard.py#L545-L593) 让当前层的首个桶提前收集下一层的两个桶。专家桶不再自己发起下一次预取，这样，即使 EP 路由需要把 token 数量传回 CPU，第二个桶也能在 CPU 等待之前开始收集。
+
+## 专家共享一个参数时，梯度先求和，范数只算一次
+
+TorchTitan 支持的混合专家模型 Muse Spark 有个叫 `output_postprocess` 的模块。它属于专家侧，却让每组专家共用同一份归一化权重。[声明 EP 布局的代码](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/storage_sharding/flex_shard.py#L451-L517) 分开处理两种参数。
+
+- `S(dim)` 表示 EP 已经沿某维切分参数。适配层记录外层布局，后续初始化知道这张卡负责全局权重的哪一段。
+- `R` 表示沿 EP 复制。每组专家只见过分给自己的 token，算出的梯度只有一部分。`set_partial_grad_group` 指定先沿 EP 求和，再在各自的存储组里做 Reduce-Scatter。
+
+假设同一标量在两组专家上的局部梯度分别为 3 和 4。先求和得到 7，两边都拿到 7。接下来算全局 L2 范数，如果把两份都算进去，这个标量对范数平方的贡献就会翻倍。
+
+<PerfBars label="共享标量对全局 L2 范数平方的贡献" unit=""
+  rows={[["直接累加两个副本 · 7² + 7²",98],["按副本数修正 · 两份 7² ÷ 2",49]]}
+  caption="梯度要合并两个来源，合并后相同的两份数值只贡献一次。" />
+
+[_grad_norm](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/storage_sharding/flex_shard.py#L594-L656) 在梯度沿 EP 求和之后、跨卡归约全局范数之前，把复制参数的局部 L2 范数除以副本数的平方根。一般的 p 范数就除以副本数的 `1/p` 次方。无穷范数取最大值，重复项不会改变结果。这里修正的是计算范数的中间值，梯度本身仍是 7。
+
+## 同一个随机种子为什么对不齐第一步
+
+FSDP2 的 DTensor 分片可以各自生成随机值。FlexShard 的参数是普通本地张量。若每张卡从同一随机状态直接初始化同样大小的分片，就可能得到重复的行。
+
+[_wrap_param_inits](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/storage_sharding/flex_shard.py#L515-L547) 用 `init_from_full` 包住各参数的初始化函数。它按完整参数的布局生成值，再让分片保留自己的部分。这个包装挂在模块上，`to_empty()` 替换参数对象后仍生效。共享权重中原本跳过初始化的一端也继续跳过。
+
+所以对齐分两次做。先把 FlexShard 分片与单卡初始化结果的对应切片对齐，检验位置。再按参数全名把 FSDP2 的本地值复制进 FlexShard，给两边喂相同数据，检验计算。上游的[四卡测试](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/tests/unit_tests/gpu/distributed/test_flex_shard_fsdp.py#L210-L310) 连跑三步 AdamW，逐步比较每个微批的损失、梯度范数、裁剪后的梯度和更新后的参数，断言用的是 `torch.equal`。
+
+```bash
+# 在已安装 TorchTitan 测试依赖的四卡环境、上游仓库根目录执行
+python -m pytest -rs tests/unit_tests/gpu/distributed/test_flex_shard_fsdp.py
+```
+
+注意查看跳过原因。测试用 `pytest.importorskip` 导入外部库，缺依赖会跳过。[GPU CI 配置](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/.github/workflows/unit_test_gpu.yaml#L122-L125) 给出了对应的安装版本。这些是上游测试的断言，不能据此推断任意硬件上的速度或数值表现。
+
+## DistMuon 只在更新时重排矩阵
+
+再看开头的另一条路径。[仓库内的 flex_shard](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/flex_shard/README.md) 接收 DTensor 参数。优化器通常可以逐元素更新，Muon 却要在一块逻辑矩阵上做 Newton–Schulz 迭代。若两张卡各拿矩阵的一半，分别对半块做迭代，结果一般不同于对完整矩阵做一次迭代。
+
+设权重共 384 行。`BlockShard` 的块大小按 `(128, 64)` 循环，逻辑矩阵依次是 A、B、C、D，行数为 128、64、128、64。假设常驻时沿列平分，更新时两张卡各负责两个完整块。
+
+<PerfLanes label="从按列存储到按完整矩阵计算" columns={["常驻分片","第一次交换","本地迭代","反向交换"]}
+  lanes={[["卡 0","A 到 D 的左半列","发 C、D 的左半列","+对完整 A、B 分别迭代","发回 A、B 右半列，收回 C、D 左半列的更新方向"],["卡 1","A 到 D 的右半列","发 A、B 的右半列","+对完整 C、D 分别迭代","发回 C、D 左半列，收回 A、B 右半列的更新方向"]]}
+  caption="这里交换的是优化器计算的输入和返回的更新方向。参数的长期归属保持按列划分。两个方向的通信都要计入更新耗时。" />
+
+`ComputeLayout` 指定临时布局。`BlockShard` 沿行分配完整块，单个矩阵也可以用 `Owned` 交给一张卡处理。`BucketConfig` 按参数全名把传输打包。[调度器](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/distributed/flex_shard/_optimizer_reshard_schedule.py#L1114-L1278) 从存储区间和计算区间的交集推导发送清单，再生成回程清单。一个桶计算时，可以准备其他桶的传输。
+
+接入新模型时先核对两件事。第一，块边界要对应真实矩阵。即使 384 能被 64 整除，把它写成六个 64 行的块也会改变算法。第二，跨多条轴的数据交换需要调用方提供覆盖对应 ranks 且顺序一致的一维通信组。计算布局不会写进优化器的状态字典，恢复时还得按原配方重建。
+
+现在可以按故障位置选入口了。第一次前向前就遇到分片重复，查 `FlexShardConfig` 的初始化和专家布局。到 `optimizer.step()` 才出现矩阵形状错误，先查 DistMuon 的块边界和传输组。两个问题的定位方法完全不同。

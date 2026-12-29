@@ -1,0 +1,141 @@
+---
+title: "训练中途掉了一组卡，TorchFT 如何决定这一步算不算完成"
+pubDate: 2026-12-29 10:25:00
+description: "从 TorchTitan 的双副本组实验读懂逐步投票、DiLoCo、学习率恢复和数据断点。用一次失败的更新检查步号、学习率与保存时机。"
+categories:
+  - "📝学习"
+tags:
+  - "TorchTitan"
+  - "训练系统"
+  - "软件设计"
+series: torchtitan
+part: "扩展实践"
+order: 25
+draft: false
+---
+
+import TitanMap from '../../components/torchtitan/TitanMap.astro';
+import TitanRLFlow from '../../components/torchtitan/TitanRLFlow.astro';
+import TitanFTMesh from '../../components/torchtitan/TitanFTMesh.astro';
+
+第 100 步刚结束，第二个副本组失联了。第一个组已经算出了下一步的梯度，它能直接把第 101 步写进断点吗？TorchFT 是 PyTorch 的容错训练库。在 TorchTitan 的 TorchFT 实验中，要先看副本之间采用哪种同步方式，然后才能判断这次更新有没有生效。
+
+<TitanMap current={25} />
+
+## 八张卡拆成两个能独立启动的副本组
+
+先考虑两组各四张卡，组内用全分片数据并行（FSDP）。每组的四个进程合起来拥有完整模型。普通的混合分片数据并行（HSDP）可以在一个作业里配置两份副本。接入 TorchFT 时，每组单独启动一个 TorchTitan 实例，再由 TorchFT 协调哪些组可以共同训练。
+
+<TitanFTMesh />
+
+图中 Lighthouse 是协调服务。每个实例使用不同的 `replica_id`，通过同一个 Lighthouse 协商本次参与训练的副本组。满足最低参与条件的一组成员称为 **quorum**。逐步同步时，[TorchFTManager](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/experiments/torchft/manager.py#L152-L212) 把一个由 TorchFT 管理的进程组注册为 `dp_replicate`，给 FSDP 参数组装上额外的归约钩子。各组内部完成梯度分片后，同一列的进程再求平均。
+
+如果 GPU 5 故障，第二组就缺失了一个分片。第一组仍有完整模型，满足最低参与条件时有机会继续训练。若只剩一组且其中也缺了一张卡，组间的冗余就不够了。单机八卡示例可以演示副本协作，无法防住整台机器断电，实际部署还要考虑副本和协调服务的位置。
+
+### 不同组为什么不会读到同一份数据
+
+[数据加载器拿到的编号](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/experiments/torchft/trainer.py#L270-L326)来自 `get_dp_info`。若每组数据并行度为 4，配置 `group_size=2`，数据集按 `4 × 2 = 8` 份切分。每个进程的全局数据编号等于 `4 × replica_id + 组内数据编号`。
+
+| 副本组 | 组内数据编号 | 数据集分片编号 |
+| --- | --- | --- |
+| 0 | 0、1、2、3 | 0、1、2、3 |
+| 1 | 0、1、2、3 | 4、5、6、7 |
+
+这里的 `group_size` 表示配置的副本组总数。某一组临时退出，存活组的数据编号不会因此重排。假设每个进程每个微批处理 1024 个 token，没有流水线并行，配置的全局每步预算为 16384 个 token。梯度累积次数就是 `16384 / (8 × 1024) = 2`。只有一组参与时，两轮仍然只处理 `4 × 1024 × 2 = 8192` 个 token。记录吞吐时要区分配置的全局预算和当前参与组实际处理的数量。
+
+## 上游示例选择 DiLoCo，逐步投票需要另一份配置
+
+DiLoCo（Distributed Low-Communication）是一种低通信量的分布式训练算法。各组在本地更新多步，再做跨组同步。打开 [Llama 3 实验配方](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan_recipes/torchft/llama3.py#L29-L88)，会看到 `semi_sync_method="diloco"`、`sync_steps=10`、`num_fragments=2` 和 `checkpointer=None`。因此原样启动得到的是半同步训练，也没有启用持久化断点。前面拓扑图里的逐步跨组归约对应另一种模式。
+
+| `semi_sync_method` | 跨组协作发生在何时 | 哪段代码负责 |
+| --- | --- | --- |
+| `None` | 每个优化步骤都协商成员并判断是否提交 | TorchFT 优化器容器和训练引擎 |
+| `"local_sgd"` | 各组本地训练，按指定间隔同步 | LocalSGD 的同步钩子 |
+| `"diloco"` | 本地优化与跨组的外层优化分开，可分片同步 | DiLoCo 的同步钩子与外层优化器 |
+
+[半同步入口](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/experiments/torchft/manager.py#L215-L276)把 `sync_steps` 传给 `sync_every`。DiLoCo 允许把模型分成几部分，在不同时间同步。示例里内层用 AdamW，配置的学习率为 0.0008，外层为每个模型片段创建带 Nesterov 动量的随机梯度下降优化器，学习率为 0.7，动量为 0.9。这两个学习率服务于不同的更新过程。调整 `fragment_sync_delay` 还可以让同步和后续本地计算重叠，但各组应用全局更新的时间也会改变。
+
+要复现逐步提交逻辑，可以在自己的 Python 配方里保留原有模型与优化器，替换同步设置并启用专用断点管理器。下面的超时数值用于演示层次关系，实际要按恢复数据量和集群通信耗时调整。
+
+```python
+from torchtitan.experiments.torchft.checkpoint import TorchFTCheckpointManager
+from torchtitan_recipes.torchft.llama3 import (
+    llama3_torchft_replica_0,
+    llama3_torchft_replica_1,
+)
+
+def _per_step(config):
+    config.fault_tolerance.semi_sync_method = None
+    config.fault_tolerance.min_replica_size = 1
+    config.fault_tolerance.use_async_quorum = False
+    config.fault_tolerance.timeout_ms = 60_000
+    config.comm.train_timeout_seconds = 120
+    config.checkpointer = TorchFTCheckpointManager.Config(
+        folder="ft_per_step", interval=10, last_save_model_only=False
+    )
+    return config
+
+def replica_0():
+    return _per_step(llama3_torchft_replica_0())
+
+def replica_1():
+    return _per_step(llama3_torchft_replica_1())
+```
+
+[实验说明](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/experiments/torchft/README.md#prerequisites-for-using-torchft-with-torchtitan)对逐步模式有版本要求。它依赖 TorchFT 能恢复组内各进程步号不同的状态，上游指定使用包含该修复的源码版本，或 2026 年 12 月 10 日及以后的 `torchft-nightly`。先在与该提交匹配的 TorchTitan 环境里安装相应依赖，再把上面的代码存为源码根目录下的 `my_ft.py`。
+
+在同一台八卡机器上，可以按[启动脚本](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/run_train.sh)分别在三个终端运行以下三条命令。使用新的实验输出目录，两个实例共享同一套断点路径。
+
+```bash
+torchft_lighthouse --min_replicas 1 --quorum_tick_ms 100 --join_timeout_ms 10000
+
+NGPU=4 CUDA_VISIBLE_DEVICES=0,1,2,3 MODULE=my_ft CONFIG=replica_0 \
+  ./run_train.sh --output-dir outputs/ft-demo
+
+NGPU=4 CUDA_VISIBLE_DEVICES=4,5,6,7 MODULE=my_ft CONFIG=replica_1 \
+  ./run_train.sh --output-dir outputs/ft-demo
+```
+
+这里让 Lighthouse 和训练端都接受至少 1 组参与。若 Lighthouse 允许单组加入，训练端却要求至少 2 组，单组可能反复加入又反复被否决。逐步模式默认 `max_retries=10`，连续失败 10 次后再失败就会抛错。若任务必须等两组到齐，两处最低数量要一起调整。
+
+## 完成一次前反向并不保证这一步能提交
+
+现在回到第 101 步。逐步模式有两个不同的判断点。`start_quorum()` 负责组织本次参与者，必要时恢复状态。`should_commit()` 决定本轮计算是否可以交给优化器更新。
+
+<TitanRLFlow steps={[
+  ["清梯度前","准备恢复所需的模型状态","训练线程在前反向开始前获取快照，避免后台读取时触发重新分片。"],
+  ["zero_grad","调用 start_quorum() 协商成员，必要时恢复状态","同步模式先完成协商再计算，异步模式允许协商和计算重叠。"],
+  ["前反向","检查损失和梯度范数","若出现非有限值，上报本次错误，参与提交投票。"],
+  ["提交投票","should_commit()","通过后调用内部优化器，被否决就跳过本次更新。"],
+  ["训练循环","按提交结果决定下一步","已提交才推进学习率与步号，并按配置检查是否保存和验证。"]
+]} caption="逐步协商模式下的一次尝试。被否决的计算仍会花时间，但不能当作一次成功更新。" />
+
+[优化器容器](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/experiments/torchft/optimizer.py#L117-L192)只调用一次 `should_commit()`，把结果记在 `step_committed`。只有通过投票，才推进学习率调度器和可选的指数移动平均（EMA）。[训练引擎](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/experiments/torchft/trainer.py#L147-L180)也只在这时把已完成步数加一。若投票失败，[外层循环](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/experiments/torchft/trainer.py#L645-L673)会跳过这次断点和验证。
+
+为什么要记录布尔值？假设一个落后组从第 98 步恢复到健康组的第 100 步，在此期间本次投票失败了。步号从 98 变为 100，但这组自己没有提交任何更新。下一次尝试应从恢复后的第 100 步继续，用恢复后的学习率计算第 101 步。只比较前后步号就会误判。
+
+还有一个容易忽略的细节。外层循环复用了数据迭代器。失败后重试的是同一个**优化步号**，已取走的微批未必会原样重放。验证恢复语义时，要把步号与输入样本编号分开记录。
+
+## 在线恢复和磁盘断点各自保存什么
+
+启用 [TorchFTCheckpointManager](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/experiments/torchft/checkpoint.py#L108-L205) 后，需要同时关心三条状态路径。
+
+| 路径 | 谁写、谁读 | 主要用途 |
+| --- | --- | --- |
+| 在线状态同步 | 健康组提供模型、优化器、学习率、训练状态及可选 EMA | 落后组恢复后接着训练 |
+| 完整训练断点 | 当前 `participating_rank() == 0` 的组负责写 | 所有组退出后从持久化状态重启 |
+| 各组的数据加载器断点 | 每组独立写入自己的目录 | 恢复各自的数据读取位置，减少重复读取 |
+
+异步协商时，后台线程可能在模型做前向时请求恢复状态。直接调用 `model.state_dict()` 可能触发 FSDP 保存钩子，把前向正在用的权重重新分片。因此训练线程会在协商开始前准备快照。前面示例特意选同步协商，方便先验证状态恢复，再切换为异步观察性能。
+
+逐步模式下，完整断点还包含 TorchFT 管理器的步号。旧断点缺少 `torchft.step` 时，按[迁移说明](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/experiments/torchft/README.md#explanation)可以仅在本次恢复时把 `"torchft"` 加进 `checkpointer.exclude_from_loading`，前提是所有副本组都从同一个断点开始。半同步模式的管理器步号只在同步时增长，无法唯一标识本地权重，所以这里没有保存同一项。
+
+各组的数据加载器默认按已提交步骤保存。恢复时，[加载代码](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/experiments/torchft/checkpoint.py#L207-L285)会查找不晚于完整断点步号的本组数据状态。例如每 10 步保存一次完整断点，第 101 步提交后作业意外中止。此时最新完整断点在第 100 步，本组数据记录却可能已经到第 101 步。假如第 100 步的数据记录没能保存到磁盘，只有第 99 步和第 101 步的可用记录，就选第 99 步。这样可能重复读到少量数据，至少不会因为直接跳到第 101 步而跳过尚未提交的数据。
+
+## 后端接入先验证三种失败路径
+
+1. **单次投票被否决。** 用[训练器单测](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/experiments/torchft/tests/test_torchft_trainer.py#L782-L914)里的模拟管理器，依次返回失败和成功，核对学习率只推进一次，断点检查也只执行一次。
+2. **一组带着旧状态重新加入。** 对照[恢复单测](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/experiments/torchft/tests/test_torchft_checkpoint.py#L480-L533)，比较恢复后第一次更新的学习率、参数和优化器状态。只对比恢复瞬间的权重，查不出动量恢复错误。
+3. **组间通信迟迟没有返回。** 先核对毫秒与秒的换算。示例从配方继承的 `fault_tolerance.process_group_timeout_ms` 是 10000 毫秒，用于配置跨组通信超时。[管理器代码](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/experiments/torchft/manager.py#L50-L67)给 Gloo 和 NCCL 都传入这个值，但字段注释只确认 Gloo 生效。示例选择 NCCL，需要在目标环境实测故障检测时间。启动命令中的 `--join_timeout_ms` 则用于协调服务等待成员加入。这份配置把管理器超时设为 60 秒，组内训练通信超时设为 120 秒。环境变量 `TORCHFT_TIMEOUT_SEC` 会覆盖管理器设置。[引擎启动检查](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/experiments/torchft/trainer.py#L97-L111)会在管理器超时大于或等于组内训练超时时发出警告。组内看门狗若先退出，跨组恢复就来不及完成。
+
+最后单独记录尝试次数和提交次数。一次重试消耗的计算时间确实存在，但它不会推动学习率和模型状态前进。评估容错开销时，用总耗时除以成功提交的更新数，才看得出这段恢复实际付出了多少代价。

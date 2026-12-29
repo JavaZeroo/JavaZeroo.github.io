@@ -1,0 +1,43 @@
+---
+/** 展示 LoRA 稠密投影的两条路径，标明 W、A、B 的存储形状与缩放位置。 */
+---
+<figure class="tt-lora">
+  <svg role="img" aria-label="输入同时通过冻结的原权重和可训练的 A、B 投影，两个结果相加" viewBox="0 0 380 326" style="min-width:0">
+    <defs><marker id="tt-lora-head" viewBox="0 0 8 8" markerWidth="6" markerHeight="6" orient="auto" refX="7" refY="4">
+      <path d="M0 0 L8 4 L0 8Z" fill="var(--text-2)"/>
+    </marker></defs>
+    <g text-anchor="middle">
+      <text x="190" y="20">输入向量 x · 4096 维</text>
+      <g fill="none" stroke="var(--text-2)" stroke-width="1.5" marker-end="url(#tt-lora-head)">
+        <path d="M190 28 V40 H98 V111"/>
+        <path d="M190 28 V40 H282 V55"/>
+        <path d="M282 104 V124"/>
+        <path d="M282 172 V193"/>
+        <path d="M98 177 V261 H170"/>
+        <path d="M282 227 V261 H210"/>
+        <path d="M190 280 V301"/>
+      </g>
+      <rect x="16" y="114" width="164" height="62" rx="6" fill="var(--bg-2)" stroke="var(--text-2)" stroke-dasharray="5 3"/>
+      <text x="98" y="139">冻结的 W</text>
+      <text x="98" y="160">4096 × 4096</text>
+      <g fill="var(--cat-emerald)" stroke="var(--cat-emerald)" fill-opacity=".12">
+        <rect x="200" y="57" width="164" height="47" rx="6"/>
+        <rect x="200" y="125" width="164" height="47" rx="6"/>
+      </g>
+      <text x="282" y="76">训练 A</text><text x="282" y="95">8 × 4096</text>
+      <text x="282" y="144">训练 B</text><text x="282" y="163">4096 × 8</text>
+      <rect x="200" y="194" width="164" height="33" rx="6" stroke="var(--cat-amber)" fill="var(--cat-amber)" fill-opacity=".1"/>
+      <text x="282" y="216">乘以 16 / 8 = 2</text>
+      <circle cx="190" cy="261" r="18" stroke="var(--text)" fill="var(--surface)"/>
+      <text x="190" y="266">＋</text>
+      <text x="190" y="318">输出向量 · 4096 维</text>
+    </g>
+  </svg>
+  <figcaption>以单个无偏置投影为例。A 把输入压到 8 维，B 恢复到输出维度。两条路径的输出长度相同，才能逐元素相加。</figcaption>
+</figure>
+<style>
+  .tt-lora { border:1px solid var(--border); border-radius:var(--r); background:var(--surface); padding:.85rem; }
+  .tt-lora svg { width:100%; max-width:480px; display:block; margin:auto; font-family:var(--font-sans); }
+  .tt-lora text { fill:var(--text); font-weight:500; font-size:14px; }
+  .tt-lora figcaption { margin-top:.85rem; text-align:center; color:var(--text-2); font-size:.88rem; }
+</style>

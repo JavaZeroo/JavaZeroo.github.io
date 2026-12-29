@@ -1,0 +1,107 @@
+---
+title: "明明存到了第 1200 步，为什么 TorchTitan 从第 1001 步继续？"
+pubDate: 2026-12-29 10:16:00
+description: "分清 DCP 续训断点、最终权重导出和初始权重，追踪异步暂存和写盘时序，再用 Llama 3 的 Q、K 行号核对 Hugging Face 格式转换。"
+categories: ["📝学习"]
+tags: ["TorchTitan","训练系统","DCP","断点恢复"]
+series: torchtitan
+part: "训练与诊断"
+order: 16
+draft: false
+---
+
+import TitanMap from '../../components/torchtitan/TitanMap.astro';
+import TracePath from '../../components/torchtitan/TracePath.astro';
+
+任务跑完 1200 步，把总步数改成 1500 后重新启动，日志却显示从 1001 开始。输出目录里确实有第 1200 步的文件。少掉的 200 步去哪了？
+
+<TitanMap current={16} />
+
+## 自动续训会扫描哪些目录
+
+沿用[检查点指南](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/components/checkpointer/README.md)中的例子。给训练配方加上 PyTorch 分布式检查点（DCP）管理器，每隔 500 步保存一次，最后一步只导出模型。这里假设使用普通全参数训练，没有额外的初始权重映射。
+
+```python
+from torchtitan.components.checkpointer import CheckpointManager
+
+cfg.training.steps = 1200
+cfg.checkpointer = CheckpointManager.Config(
+    interval=500,
+    last_save_model_only=True,
+)
+```
+
+```text
+checkpoint/
+├── step-500/            完整训练断点
+├── step-1000/           完整训练断点
+└── exports/
+    └── step-1200/       最后一步导出的模型权重
+```
+
+第 1200 步的权重包含那 200 步学到的东西。但要接着更新，训练还需要 AdamW 两份矩状态、学习率调度器、完成步数和数据迭代位置。用第 1200 步权重搭配第 1000 步优化器，既无法复现原训练，也容易把一批数据用两遍。
+
+[自动查找逻辑](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/components/checkpointer/base.py#L690-L719)只挑检查点根目录下可恢复的 `step-N`。在[DCP 后端](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/components/checkpointer/dcp.py#L568-L577)，判断依据是完成标记文件 `.metadata`。即使步数更大，只有部分分片、缺少标记的目录也会被略过。`exports/step-1200` 位于子目录，根本没有进入这次扫描。这里选到 1000，所以下一次更新是 1001。要在训练结束后从最后一步继续，结束前就应设 `last_save_model_only=False`，保留最后一次完整状态。
+
+## 指定初始权重为什么也没生效
+
+[BaseCheckpointManager.load](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/components/checkpointer/base.py#L406-L495) 分开处理两种需求。续训要找本次任务已经写出的进度，新实验才需要初始权重。用同一个输出目录反复启动，这个区别就很重要。
+
+| 启动时的选择 | 目录的实际情况 | 加载结果 |
+|---|---|---|
+| 指定 `--resume-step 500` | `step-500` 完整 | 直接恢复第 500 步 |
+| 指定 `--resume-step 500` | 文件夹缺失或没有完成标记 | 报错，即使有第 1000 步也不会自动改选 |
+| 自动选择（默认值 `-1`） | 根目录有可用断点 | 取最大可用步数，普通训练忽略 `initial_load_path` |
+| 自动选择 | 根目录没有可用断点 | 尝试加载初始权重。未指定来源就保留模型的初始化结果 |
+
+若想用第 1200 步的导出权重做新实验，把输出目录换成一个没有旧断点的目录，将 `initial_load_path` 设为导出目录的绝对路径。默认的 `initial_load_model_only=True` 只加载权重。若文件是 Hugging Face（HF）格式，还要正确设置 `initial_load_in_hf`。
+
+还有一个特殊的 `step-0`。设置 `create_seed_checkpoint=True` 并在单设备上启动，[训练入口](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/train.py)会保存初始化后的模型并退出。在普通训练中，显式指定第 0 步，或者自动查找只找到这个断点时，会优先加载它的模型权重。
+
+低秩适配（LoRA）还可能只保存一小部分参数。若配置了[参数来源映射](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/components/checkpointer/base.py#L801-L820)（`model_param_checkpoint_type_map`），每个参数就会按完整名称分类，续训时可能同时读取基础权重和本地断点。
+
+| 类别 | 第一次训练 | 续训 | 典型用途 |
+|---|---|---|---|
+| `BASE` | 从基础权重读 | 仍从基础权重读 | 冻结的预训练权重 |
+| `CHECKPOINT` | 从基础权重读 | 从训练断点读 | 参与更新的预训练权重 |
+| `NEW` | 保留新初始化的值 | 从训练断点读 | 新增适配器 |
+
+这时即使本地断点完整，也要保存可访问的基础模型版本。原本没写进断点的冻结权重无法从适配器参数还原。
+
+## 保存返回时，哪些数据已经可以改
+
+开启异步保存，可能看到第 500 步刚结束就进入第 501 步。此时要区分两个完成事件。**暂存完成**意味着这份快照已脱离下一次参数更新会改写的存储。**写盘完成**才意味着后台保存任务结束。
+
+<TracePath label="async_with_pinned_mem 模式下，训练与保存如何交错" rows={[
+  ["第 500 步更新后","启动设备到锁页主机内存的暂存","后台准备第 500 步的快照。此时不能直接覆盖还在读取的状态。"],
+  ["第 501 步前反向","计算可以与暂存重叠","下一步能先计算梯度，参数还保持第 500 步更新后的值。"],
+  ["第 501 步更新前","maybe_wait_for_staging()","若暂存尚未完成，在这里等待。暂存完成就能更新参数，后台仍可能在写文件。"],
+  ["下一次保存或关闭时","等待后台写入结束","保存任务可能在这里报告错误。最后一次保存走同步路径。"]
+]} caption="前反向能覆盖一部分暂存时间。若主机拷贝更慢，等待就会出现在下一次更新之前。" />
+
+可以把 [TrainingEngine.optim_step](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/training_engine.py#L983-L994) 与 [DCP 对两个完成事件的处理](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/components/checkpointer/dcp.py#L515-L567) 并排看。`staging_future` 对应暂存，`save_future` 对应写入。只量 `save_checkpoint` 调用耗时，会漏掉后续等待。排查周期性卡顿时，把保存步、下一步更新和下次保存放在同一条时间线上。
+
+## 换成 HF 权重，为什么键和形状都对了还会算错
+
+训练断点沿用本地模型的参数组织。导出时还要遵守目标模型的命名、融合方式和行顺序。[Llama3StateDictAdapter](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/llama3/state_dict_adapter.py#L24-L117) 先拆开本地的融合投影（例如把前馈层 `w13` 拆成门控和上投影两份权重），再按层映射名称。query 投影（Q）和 key 投影（K） 各自按头数重新排列。原因在于旋转位置编码（RoPE）的配对方式。TorchTitan 的 [ComplexRoPE](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/common/rope.py#L349-L376) 让相邻两维配对，HF 版本从前后半段各取一维。value 投影（V）不参与旋转，无需这次排列。
+
+以 Q 的一个头为例，假设它有 6 行，每行用行号代表。`_permute` 将每头的行分成 3 对，再交换“第几对”和“对内第几个”这两维。
+
+| 操作 | 行号 |
+|---|---|
+| 按原顺序读入 | `0 1 2 3 4 5` |
+| 两两分组 | `[0,1] [2,3] [4,5]` |
+| 转置后分为两行 | `[0,2,4] [1,3,5]` |
+| 展平写给 HF | `0 2 4 1 3 5` |
+
+导入时用 `_reverse_permute` 还原。行数和列数从头到尾都能对得上，单看形状无法发现少做了一次排列。写新适配器时，给每行填不同的值，先核对导出的具体顺序，再验证导出后读回的结果。即使两个方向碰巧犯了互相抵消的错误，独立检查中间结果也能发现。
+
+## 一次恢复演练应该比较什么
+
+选固定数据、确定性执行和同一套并行设置。从同一初值跑两条路径。一条连续跑完 6 步，另一条在第 5 步保存完整断点、重启后再跑一步。两条路径都按 6 步设置学习率调度，避免为了制造中断而改了训练曲线。
+
+1. 第 6 步取数后，核对输入、标签、位置和填充掩码。改过数据并行度时，先看[数据加载器的恢复限制](/2026/12/29/torchtitan-14-grain-packing/)。
+2. 更新前，核对学习率、损失和梯度范数。若排除了 `optimizer`，也必须排除 `lr_scheduler`，此时属于部分加载。
+3. 更新后，对比参数、优化器状态和指数移动平均（EMA）副本。中途启用 EMA 时，旧断点缺少对应键，可在第一次恢复时排除 `ema`，让副本从已加载的权重开始。下一次恢复前记得移除这条例外。
+
+若只在某个进程上偶发不一致，先用[性能与正确性诊断](/2026/12/29/torchtitan-17-observability/)里的重放机制，把一次前反向单独拿出来检查。

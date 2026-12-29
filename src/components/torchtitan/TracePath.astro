@@ -1,0 +1,27 @@
+---
+/** 按行呈现对象的变化。每行分别给出阶段、操作与此时可观察到的状态。 */
+interface Props { label:string; rows:[string,string,string][]; caption:string }
+const {label,rows,caption}=Astro.props;
+---
+<figure class="tracepath" aria-label={label}>
+ <div class="track">
+ <div class="track-title">{label}</div>
+ {rows.map(([stage,op,result],i)=><div class="station">
+   <span>{i+1}</span><b>{stage}</b><div><strong>{op}</strong><div>{result}</div></div>
+ </div>)}
+ </div>
+ <figcaption>{caption}</figcaption>
+</figure>
+<style>
+.tracepath{margin:1.6rem 0}
+.track{padding:.35rem 1rem;background:var(--surface);border-radius:14px;border:1px solid var(--border-2)}
+.track-title{font-weight:650;padding:.55rem 0;border-bottom:1px solid var(--border-2)}
+.station{display:grid;grid-template-columns:1.65rem minmax(6rem,24%) 1fr;align-items:center;gap:.85rem;position:relative;line-height:1.55;font-size:.93rem;overflow-wrap:anywhere;text-align:left}
+.station+.station{border-top:1px dashed var(--border-2)}
+.station>div{padding:.85rem 0;color:var(--text-2)}
+.station strong{color:var(--text)}
+.station span{display:grid;place-items:center;width:1.65rem;height:1.65rem;font-size:.82rem;border-radius:50%;color:var(--text);background:color-mix(in srgb, var(--cat-emerald) 22%,var(--bg));z-index:1}
+.station:not(:last-child)::after,.station:not(:first-child)::before{content:'';position:absolute;left:.8rem;top:50%;bottom:0;border-left:2px solid var(--cat-emerald)}
+.station:not(:first-child)::before{top:0;bottom:50%}
+@media(max-width:580px){.station{grid-template-columns:1.65rem 1fr;gap:0 .65rem;padding:.7rem 0;align-items:start}.station:not(:last-child)::after{top:1.5rem}.station:not(:first-child)::before{bottom:calc(100% - 1.5rem)}.station>div{grid-column:2;padding:.2rem 0 0}}
+</style>

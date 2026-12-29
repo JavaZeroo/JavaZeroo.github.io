@@ -1,0 +1,36 @@
+# TitanRL、LoRA 和 TorchFT 源码索引
+
+文章中的源码链接固定到 [pytorch/torchtitan 55ef5a1](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/README.md)。这里的数字来自该版本的配置、上游测试或手算示例。命令供读者在匹配的硬件上复现，本次写作没有运行 GPU 训练。
+
+## 第 18 篇 · 异步控制器
+
+- [六卡示例](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan_recipes/rl/alphabet_sort.py#L117-L180) 与 [模型构造](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan_recipes/rl/model_configs.py)。生成 TP4、训练 TP2。对照 21 篇时要换用批次不变性配方。
+- [Controller](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/controller/controller.py#L234-L319) 和 [WorkBuffer](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/controller/work_buffer.py#L173-L212)。组容量为 `(S+1)P`，窗口宽度为 `nP`，最大版本差的整除式保留两个减一项，避免每批只有一组时误用化简式。
+- [环境](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/examples/alphabet_sort/env.py)、[评分](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/examples/alphabet_sort/rubric.py)与[控制器测试](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/tests/rl/unit_tests/cpu/test_async_controller.py)。打分按预期轮次平均，失败组和未完成组的处理不同。
+
+## 第 19 篇 · 生成
+
+- [请求标识](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/rollout/types.py#L100-L190)、[两层路由共享策略](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/routing/strategies.py#L134-L230)、[生成端并行约束](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/generator/generator.py#L200-L230)。亲和会话在原目标负载严格大于均值的 1.5 倍时可改派。
+- [EngineLoop](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/generator/engine_loop.py)、[Dispatcher](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/generator/dispatcher.py)、[缓存标记](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/generator/vllm/engine.py#L593-L605)、[后端能力](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/generator/sglang/README.md)。版本下界按生成器和组记录，无法还原逐 token 权重。
+- [采样参数](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/generator/types.py#L20-L60) 与 [生成器测试](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/tests/rl/unit_tests/cpu/test_generator.py)。两种 top-p 计算范围由同一组四项概率演示。
+
+## 第 20 篇 · 策略损失
+
+- [优势估计器](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/rollout/advantage.py)、[样本构造器](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/trainer/training_sample_builder.py)和[批次构造器](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/trainer/training_batch_builder.py)。默认只减组均值。候选概率仅含回答位置，完整序列的目标字段才要移位。
+- [损失入口](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/trainer/losses/policy_gradient.py)、[GRPO](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/trainer/losses/grpo.py)、[DAPO](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/trainer/losses/dapo.py)与[修正项](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/trainer/losses/score_centering.py)。对称阈值 0.2 下，正优势 +0.5 的平坦区从比值 1.2 开始，负优势 −0.5 的平坦区到 0.8 结束。
+- [损失测试](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/tests/rl/unit_tests/cpu/test_losses.py)涉及损失分母、温度与逐 token 梯度权重。
+
+## 第 21 篇 · 权重与数值验证
+
+- [模型传输设计](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/transport/MODEL_STATE_DICT_TRANSPORT.md)、[读取计划](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/transport/model_state_dict.py#L232-L403)、[双缓冲](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/transport/_double_buffered_reader.py)、[更新时序](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/controller/controller.py#L1588-L1624)。区分有效字节数、暂存区对齐和等待上一版读取的阻塞时间。
+- [批次不变性说明](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/BITWISE_PARITY.md)、[调试配方](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan_recipes/rl/alphabet_sort.py#L692-L786)、[回归脚本](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/scripts/rl/loss_compare.py#L147-L211)、[A10G 测试](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/.github/workflows/integration_test_8gpu_rl.yaml#L73-L95)。默认配方两端 TP2，参考曲线使用脚本覆盖后的 TP4。
+
+## 第 24 篇 · SLAKE 与 LoRA
+
+- [图文监督微调](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan_recipes/sft/slake.py)、[消息处理](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/components/data/multimodal/mm_datasets.py#L388-L481)与[强化学习变体](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan_recipes/rl/slake.py)。视觉全量更新时需要在恢复和生成前核对视觉参数版本。
+- [配置变换](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/config/transform/lora.py)、[矩阵分片](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/models/common/lora.py)、[参数分类](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/components/checkpointer/base.py#L346-L397)与[单测](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/tests/unit_tests/cpu/models/common/test_lora.py)。LoRA 目标支持路径后缀，全量训练子树从根匹配。基础模型与训练断点共同提供恢复所需权重。
+
+## 第 25 篇 · TorchFT
+
+- [实验说明](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/experiments/torchft/README.md)、[示例配置](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan_recipes/torchft/llama3.py)和[组管理器](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/experiments/torchft/manager.py)。两个现有入口均启用 DiLoCo 且未配断点。文中的自定义变体显式切换到逐步协商，并启用 TorchFTCheckpointManager。
+- [投票](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/experiments/torchft/optimizer.py)、[步号推进](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/experiments/torchft/trainer.py#L147-L180)、[在线与磁盘恢复](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/experiments/torchft/checkpoint.py)及[失败回归用例](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/experiments/torchft/tests/test_torchft_trainer.py#L782-L914)。恢复本身能改变步号，必须用提交结果判断是否写入本次更新。

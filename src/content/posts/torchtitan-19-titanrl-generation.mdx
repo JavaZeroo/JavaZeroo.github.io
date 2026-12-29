@@ -1,0 +1,110 @@
+---
+title: "TitanRL 怎样把多轮请求送到 vLLM 和 SGLang"
+pubDate: 2026-12-29 10:19:00
+description: "跟着一个会话看两级路由、推理引擎的同步执行、KV 缓存隔离和采样概率。用请求指标定位第二轮变慢的原因。"
+categories:
+  - "📝学习"
+tags:
+  - "TorchTitan"
+  - "TitanRL"
+  - "强化学习"
+series: torchtitan
+part: "TitanRL"
+order: 19
+draft: false
+---
+
+import TitanMap from '../../components/torchtitan/TitanMap.astro';
+import TitanRLFlow from '../../components/torchtitan/TitanRLFlow.astro';
+import TitanRLRouting from '../../components/torchtitan/TitanRLRouting.astro';
+
+同一道排序题，第一轮输入 500 个 token，第二轮只追加 20 个，首个输出 token 却来得更慢。是请求在排队，还是推理引擎又算了一遍前文？要回答这个问题，需要把会话送到哪张卡、前缀缓存能否命中、请求在哪个版本下执行分开看。
+
+<TitanMap current={19} />
+
+## 一条轨迹的三种标识
+
+假设提示组编号为 5，其中一条轨迹编号为 2。[采样工作进程](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/rollout/rollouter.py#L682-L706)在每轮开始时调用一次 `generate_fn`。第一轮的请求编号是 `group=5/rollout=2/turn=0`。第二轮只有最后一段改成 `turn=1`。
+
+| 参数 | 第二轮传入的值 | 用途 |
+| --- | --- | --- |
+| `group_id` | `5` | 把同一道题的多条轨迹归到一起，生成端按组记录缓存使用的策略版本 |
+| `routing_session_id` | `group=5/rollout=2` | 让同一条轨迹的多轮请求尽量落到同一处 |
+| `request_id` | `group=5/rollout=2/turn=1` | 把本轮结果发回等待它的调用方，完成后释放该请求占用的负载 |
+
+[vLLM 适配器](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/generator/vllm/engine.py#L763-L810)把单个请求的 `n` 固定为 1。同一题采样 8 次，第一轮就会有 8 个独立请求。每条轨迹都能自行结束或发起下一轮。负责套用对话模板的渲染器提供停止 token，适配器关闭生成配置里额外的序列结束符（EOS）规则，避免两套停止条件各自截断回答。
+
+## 两级路由怎样为请求分配生成资源
+
+一次生成要携带完整的提示 token，遇到图文任务还会附上图像。把这些内容全部转发给同一个路由进程，它很容易成为瓶颈。[控制器创建的生成函数](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/controller/controller.py#L780-L817)只用编号向路由器预订位置，拿到目标生成器的调用句柄后，再把实际输入直接发过去。
+
+<TitanRLFlow steps={[
+  ["采样进程","用请求编号预订，按会话选路","传入 request_id 和 routing_session_id。"],
+  ["外层路由","返回生成器 B 的 rank 0 句柄","只记录一笔在途请求，提示内容留在调用方。"],
+  ["采样进程","把 Prompt 直接发给 B","B 的 rank 0 登记调用方，等待调度。"],
+  ["内层路由","在 B 内选一个 DP 副本","同一副本内的张量并行进程收到相同的请求序列。"],
+  ["结果分发器","按 request_id 找到等待方","返回生成结果，释放副本负载。调用方再归还外层预订。"]
+]} caption="两级路由负责不同范围的负载。生成器内部只有一个数据并行副本时，直接把请求交给副本 0。" />
+
+这里有个容易配错的地方。想把[上一篇的六卡实验](/2026/12/29/torchtitan-18-titanrl-controller/)扩成两份独立的生成器，应当把 `Controller.Config.num_generators` 改成 2，保留每份的张量并行度（TP）为 4、数据并行度（DP）为 1。生成用 8 卡，训练仍用 2 卡，一共 10 卡。
+
+在这个版本里，[Generator.Config](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/generator/generator.py#L201-L229) 只允许为了专家并行（EP）把单个生成器内部的 DP 设为大于 1。举例来说，一份混合专家模型用 DP 为 2、TP 为 4 时，EP 必须覆盖全部 8 个进程。内层路由给两个 DP 副本分配不同的请求，它们仍要协作完成专家计算。若把稠密模型的内部 DP 直接改成 2 并保留 EP 为 1，配置检查就会报错。
+
+## 第二轮为什么会换地方
+
+[外层](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/routing/inter_generator.py#L48-L106)和[内层](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/routing/intra_generator.py#L32-L84)默认都用会话亲和策略。新会话通常交给在途请求最少的候选端，之后尽量沿用同一端。这样就有机会复用历史 token 在注意力层留下的 key 和 value，也就是 KV 缓存。
+
+假设这一层有四个候选端，上一轮用了 A。按 [StickySessionRoutingStrategy](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/routing/strategies.py#L134-L218) 的默认配置，A 的在途请求数**严格大于**所有候选端均值的 1.5 倍，才会因过载触发重新选择。
+
+<TitanRLRouting />
+
+负载的单位是请求数。一条刚开始读长文的请求和一条快结束的短回答都只算 1。如果前缀特别长，可以对比默认配置与 `repin_load_ratio=None`。后者关闭因过载改派的逻辑，可能省掉重新处理前文的时间，也可能让同一个生成器排队更久。仍要看真实的等待时间和缓存命中情况。
+
+## 同一副本的并行进程必须接收相同请求
+
+到达生成器后，先由 [EngineLoop](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/generator/engine_loop.py#L276-L397) 统一安排。rank 0 决定下一步做什么，用 CPU 上的 Gloo 通信组广播决定，其他进程跟着执行。每个进程只取属于自己 DP 副本的请求。同一个 TP 组里的进程因此看到相同的请求顺序。
+
+为什么顺序也要一样？假设 TP 组里两张卡分别看到 `[A, B]` 和 `[B, A]`。即便两边的张量形状恰好相同，合并各自计算结果时也可能把两道题混到一起。某个进程单独拒绝请求，还可能让其他进程一直等它参与集合通信。因此给新引擎实现 `add_requests` 时，要让同一 TP 组对同一个非法请求作出一致判断。
+
+调度循环有三个主要动作。
+
+| 动作 | 各进程做什么 |
+| --- | --- |
+| `STEP` | 接收属于本副本的请求，推进一段推理，收集已完成的回答 |
+| `LOAD_MODEL_STATE_DICT` | 在推理步骤之间安装权重，所有进程完成后更新版本号 |
+| `CLOSE` | 退出循环并释放引擎资源 |
+
+[默认设置](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/generator/generator.py#L161-L180)允许连续推进至多 16 个引擎步骤，再做下一次全局调度。期间新请求可以入队，稍后集中处理输入前缀，也就是 prefill。较长的间隔能减少逐个请求打断解码的次数，但刚入队的请求可能要等更久。16 是引擎调用上限，每次调用可以服务多个请求，所以不能拿它当作每条回答的生成长度。
+
+## 复用历史 KV 时，策略版本怎样记录
+
+假设生成器 B 第一次接收第 5 组时，策略版本为 7。第二轮到来前，权重更新到了 8。是否还允许使用第 5 组原来的缓存？[引擎决策逻辑](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/generator/engine_loop.py#L517-L541)与 [vLLM 输入转换](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/generator/vllm/engine.py#L591-L607)要一起读。
+
+| `reset_kv_cache_on_model_state_dict_load` | 第 5 组再次到 B | 新来的第 6 组 |
+| --- | --- | --- |
+| `False`，默认 | 沿用 B 给该组记录的版本 7 作为缓存标记 | 用当前版本 8 作为标记 |
+| `True` | 更新时清空旧缓存，运行中的请求恢复时重算 KV | 同样使用新权重计算 |
+
+标记 `cache_salt` 参与前缀缓存的匹配。即便 token 完全相同，标记不同也不能复用。反过来，标记相同也不保证命中，缓存页可能已经被逐出。保留标记 7 并不会把模型参数切回 7。当前解码仍可在版本 8 上继续。
+
+[结果分发器](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/generator/dispatcher.py#L274-L313)返回的 `Completion` 带有 `min_policy_version` 和 `max_policy_version`。上例可能得到 7 和 8，说明这轮结果有可能依赖更早的历史计算。仅凭这两个数字，无法还原第几个 token 切换了版本。需要严格对比训练和推理的数值时，先打开缓存重置，再避免本轮解码途中换权重。
+
+## 换成 SGLang 后，先核对采样范围
+
+[vLLM 的模型包装层](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/generator/vllm/model_wrapper.py#L65-L124)会把注意力等模块接到推理引擎上。换用 [SGLang](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/generator/sglang/README.md) 也保留 TorchTitan 的模型主体，由 SGLang 调度批次和管理缓存。上游有[现成配方](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan_recipes/rl/alphabet_sort.py#L190-L198)，在装好对应版本的独立环境中即可对照。这个版本的 SGLang 适配支持变长注意力，还不支持 Flex Attention 和序列并行。
+
+两个引擎的采样参数相同，实际保留的候选 token 也可能不同。[SamplingConfig](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/generator/types.py#L20-L55) 指出，vLLM 在 top-k 选出的集合里计算累计概率阈值 top-p，SGLang 在完整词表上计算这个阈值。
+
+假设四个 token 的概率依次是 0.50、0.30、0.15、0.05，设置 `top_k=3`、`top_p=0.82`。前两个 token 占前三个总概率的 `0.80 / 0.95 ≈ 84.2%`，但只占完整分布的 80%。按上述规则，前者保留两个候选，后者需要三个。即使都采到第一个 token，它在两个集合里重新归一化后的概率也分别是 0.625 和约 0.526。
+
+这就是采集训练样本时需要保存候选集合的原因。[生成结果](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/rollout/types.py#L125-L159)里的 `token_ids` 和 `token_logprobs` 分别给出采到的 token 及其对数概率。启用上述过滤时，`topk_token_ids` 和 `topk_logprobs` 还记录每个位置保留的候选及其对数概率，训练端据此还原当时的采样范围。只拿回答文本回去重算整张词表的概率，会把这部分差异误认为模型更新带来的变化。[下一篇](/2026/12/29/torchtitan-20-titanrl-loss/)沿着这些概率继续算一次组相对策略优化（GRPO）的损失。
+
+## 回到第二轮变慢的问题
+
+先关联同一会话的两次 `request_id`，然后比较[请求指标](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/generator/dispatcher.py#L415-L466)。这些时间从引擎事件计算，排查控制器和路由上的等待还需要对照端到端追踪。
+
+- `queue_time_ms` 上升，先看候选端的在途请求数，再检查调度间隔。
+- `prefill_time_ms` 上升，同时 `num_cached_tokens` 明显变少，核对是否改派、清空缓存或改写了前缀。
+- 首个 token 正常，后续变慢，看 `inter_token_latency_ms`。例如共生成 5 个 token，第一个到最后一个相隔 80 毫秒，平均间隔是 `80 / 4 = 20` 毫秒。只生成一个 token 时没有间隔，这项指标会省略。
+
+改了后端适配，可以从[生成器单测](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/tests/rl/unit_tests/cpu/test_generator.py)复查请求拒绝、缓存标记、结果分发和单 token 指标，最后再用固定输入测性能。

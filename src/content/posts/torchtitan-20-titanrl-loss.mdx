@@ -1,0 +1,130 @@
+---
+title: "从两轮回答算到一次更新，TitanRL 的 GRPO 损失如何对齐"
+pubDate: 2026-12-29 10:20:00
+description: "沿着一条多轮轨迹计算优势值、训练掩码和重要性比率，读懂 GRPO 与 DAPO 的裁剪方向、候选集重放和全局损失分母。"
+categories:
+  - "📝学习"
+tags:
+  - "TorchTitan"
+  - "TitanRL"
+  - "强化学习"
+series: torchtitan
+part: "TitanRL"
+order: 20
+draft: false
+---
+
+import TitanMap from '../../components/torchtitan/TitanMap.astro';
+import TitanRLFlow from '../../components/torchtitan/TitanRLFlow.astro';
+import TitanRLClip from '../../components/torchtitan/TitanRLClip.astro';
+
+训练端还没更新参数，记录的 `loss/ratio_mean` 却只有 0.8。到底是模型权重不一致，还是训练端算概率的方法有问题？把一条回答拆成 token，从生成时的概率算到训练损失，就能构造一个模型完全相同、比值却恰好是 0.8 的例子。
+
+<TitanMap current={20} />
+
+本文拆解组相对策略优化（GRPO，Group Relative Policy Optimization）的损失实现。TorchTitan 把它写成 DAPO（Decoupled Clip and Dynamic sAmpling Policy Optimization）损失的一种特例，后文会用同一个概率比比较两者的裁剪范围。
+
+## 同一题的奖励先变成相对优势
+
+[采样工作进程](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/rollout/rollouter.py#L516-L561)先挑出状态允许训练的轨迹，调用评分规则，再按组计算优势值（advantage）。这里的一组是同一道题的多份回答。用同题平均分作基线，就能区分回答比同组其他回答好多少。
+
+假设四条轨迹的奖励依次为 1、0.5、0.5、0。平均分是 0.5。按 [AdvantageEstimator](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/rollout/advantage.py) 的默认实现，每条轨迹的奖励减去 0.5，得到的优势值依次为 0.5、0、0、−0.5。
+
+| 轨迹 | 奖励 | 优势值 | 对回答 token 的作用 |
+| --- | --- | --- | --- |
+| 轨迹甲 | 1 | +0.5 | 倾向于提高采到的 token 的概率 |
+| 乙、丙 | 各 0.5 | 0 | 这一项策略损失不提供梯度 |
+| 轨迹丁 | 0 | −0.5 | 倾向于降低采到的 token 的概率 |
+
+只有打开 `should_std_normalize`，还会再除以组内总体标准差加 $10^{-6}$。本例总体方差为 $(0.5^2+0+0+0.5^2)/4=0.125$，因此甲的优势值会变成约 1.414。看到配置里用了 `GRPOLoss`，仍要单独检查优势值的计算方式。
+
+如果四份回答都拿 1 分，优势值全为零。[TrainingSampleBuilder](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/trainer/training_sample_builder.py#L189-L267) 默认会丢掉这种组。原来有多条轨迹，经过错误状态、空回答和缺少优势值等检查后，有奖励的轨迹不足两条，也按同一规则处理。训练突然需要采更多题时，可以先看 `rollout_reward/group_zero_std_frac`，再区分题目难度和采样失败。
+
+## 把多轮轨迹变成预测下一词的样本
+
+假设甲有两轮。为了看清数组下标，用 10 和 20 代表用户两次输入，用 11、12 和 21 代表模型输出，略去聊天模板。假定第二轮完整保留了前一轮历史。
+
+<TitanRLFlow steps={[
+  ["第一轮","10 → 11、12","10 是提示，11 和 12 由模型生成。"],
+  ["第二轮","10、11、12、20 → 21","前三个 token 来自上一轮，只需追加 20 和 21。"],
+  ["训练样本","10、11、12、20、21","回答位置的优势值都是 +0.5，提示位置填 0。"],
+  ["训练目标","11、12、20、21","预测下一个 token 时，损失掩码随标签一起移位，得到 1、1、0、1。"]
+]} caption="沿着甲的两轮对话追踪标签。用户第二次输入的 20 要参与前向计算，但不直接贡献策略损失。" />
+
+[样本构造器](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/trainer/training_sample_builder.py#L325-L503)用 `prompt_prefix_len` 表示本轮输入沿用了上一轮多少个 token。上例第一轮共 3 个，第二轮保留 3 个，所以能接着写同一个训练样本。如果环境把 12 改成了另一个 token，第二轮只能复用前两个。此时要另开样本，用共同前缀和修改后的内容重建第二轮输入，否则模型会基于错误的历史学习。
+
+再看[打包代码](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/trainer/training_batch_builder.py#L956-L1036)。输入取 `token_ids[:-1]`，标签、损失掩码、优势值和采到的 token 的对数概率都按完整序列排列，从下标 1 开始切片。这里的对数概率数组在提示位置填了零。候选概率矩阵则只存回答位置，单独处理。下表每一列对应一次预测。
+
+| 字段 | 位置 0 | 位置 1 | 位置 2 | 位置 3 |
+| --- | --- | --- | --- | --- |
+| `input_ids` | 10 | 11 | 12 | 20 |
+| `labels` | 11 | 12 | 20 | 21 |
+| `loss_mask` | 1 | 1 | 0 | 1 |
+| `advantages` | +0.5 | +0.5 | 0 | +0.5 |
+| 候选概率行 | 第 1 行 | 第 2 行 | 无 | 第 3 行 |
+
+最后一行容易错。生成器只给回答 token 返回候选概率，本例正好 3 行。对这 3 行再做一次 `[1:]` 就会漏掉 11 的候选集合。打包器会对照移位后的掩码检查行数，发现对不上就报错。
+
+[批次分配](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/trainer/training_batch_builder.py#L667-L776)还要解决长度不齐的问题。它先按长度从大到小放样本，每次选择第一个能装下的微批，算出所需微批数。再把数量补到数据并行度与流水线每步微批数之积的整数倍。例如初步需要 5 个微批，数据并行度为 2，每个流水线调度步骤有 2 个微批，就要准备 8 个位置。框架尝试重新分配样本，并用各段长度的平方和估计注意力计算量，包含尾部填充的开销。如果重新分配失败，就退回第一次分配结果，尝试从装有多条样本的微批中移出整条样本，填进多出的 3 个位置。只有能降低两边较高的计算量时才移动，剩下的空位用填充微批补齐。
+
+## 权重相同，概率比为什么只有 0.8
+
+对某个回答 token，记生成器实际采样概率为 $q$，训练端在相同上下文下算出的概率为 $p$。重要性比率 $r=p/q$ 衡量当前模型相对采样策略有多偏向这个 token。代码用对数概率相减，再取指数。
+
+沿用[生成端的例子](/2026/12/29/torchtitan-19-titanrl-generation/)。温度缩放后，词表里四个 token 的概率依次是 0.50、0.30、0.15、0.05。假设生成端只保留了前两个候选，并采到第二个。
+
+| 计算方式 | 第二个 token 的概率 | 与生成概率的比值 |
+| --- | --- | --- |
+| 生成器在两个候选中采样 | `0.30 / 0.80 = 0.375` | 1 |
+| 训练端误用完整词表 | 0.30 | `0.30 / 0.375 = 0.8` |
+| 训练端复用生成端的候选集合 | `0.30 / 0.80 = 0.375` | 1 |
+
+只要这批 token 都出现同样的概率质量差异，均值就会落到 0.8。实际排查时先看逐 token 的差值，单看均值无法确定原因。
+
+[PolicyGradientLoss](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/trainer/losses/policy_gradient.py#L149-L227) 收到 `generator_kept_token_ids` 后，在生成端留下的集合 $S$ 上重新归一化。设 $z_v$ 是训练端对候选 $v$ 给出的原始分数，$T$ 是采样温度，$y$ 是采到的 token。把温度缩放后的分数转成对数概率，就有
+
+$$
+\log p_S(y)=\frac{z_y}{T}-\log\sum_{v\in S}\exp\left(\frac{z_v}{T}\right).
+\tag{1}
+$$
+
+即使当前模型最喜欢的候选已经变了，也要沿用当时的 $S$。将式（1）减去生成器记录的 $\log q_S(y)$ 后，代码先把差值限制在 $[-10,10]$ 再取指数。这层限制主要控制指数的数值范围。接下来还有一层与优势方向相关的裁剪。
+
+## GRPO 何时让梯度变成零
+
+正优势希望采到的 token 概率上升，负优势希望它下降。为了限制一次更新能从这个方向获得多少收益，先算原收益 $rA$，再算裁剪后的收益，最后取两者中较小的一个。优化器最小化损失，所以还要取负号。
+
+$$
+\ell(r,A)=-\min\left(rA,\ \operatorname{clip}(r,1-\epsilon,1+\epsilon)A\right).
+\tag{2}
+$$
+
+[GRPOLoss](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/trainer/losses/grpo.py) 默认取 $\epsilon=0.2$，把它作为两个方向的裁剪幅度交给 [DAPOLoss](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/trainer/losses/dapo.py)。先关掉可选的梯度修正，只看式（2）。
+
+<TitanRLClip />
+
+先看两条曲线的平坦部分。甲的概率比达到 1.2 后，损失保持在 −0.6。丁的概率比低于 0.8 时，损失保持在 +0.4。两条曲线的纵轴都向上递增。
+
+把甲和丁都代入 $r=1.4$。甲的优势是 +0.5，两个收益分别是 0.7 和 0.6，损失取 −0.6。继续增大 $r$，损失保持不变。丁的优势是 −0.5，两个收益变成 −0.7 和 −0.6，损失取 +0.7。这时还需要梯度把概率压下来。
+
+所以 `loss/ratio_clipped_frac` 报告有多少比率越界，无法直接读出多少 token 的梯度为零。还需要知道优势的正负。[DAPO 数学配方](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan_recipes/rl/dapo_math.py)把下侧幅度设为 0.2，上侧设为 0.28，正优势能把概率比推到 1.28 才遇到平坦区。
+
+## 整批损失怎么合并
+
+只有当标签来自模型回答，且生成端记录的对数概率是有限值时，这个位置才参与损失计算。打包器统计这些位置，训练端在所有微批和数据并行进程之间汇总数量。[损失归一化函数](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/trainer/losses/policy_gradient.py#L31-L46)用这个全局数量作分母，最小取 1。
+
+假设两个微批分别有 3 个和 1 个有效 token，损失之和分别为 −0.9 和 +0.1。整批平均损失是 `(−0.9 + 0.1) / 4 = −0.2`。先求两个局部均值再平均只能得到 −0.1，短回答会占太大权重。若某个回答 token 的采样对数概率是负无穷，它在分子和分母里都要排除，不能直接把比值补成 1。
+
+## 更换策略损失时要核对的两条路径
+
+[策略损失接口](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/trainer/losses/README.md)要求子类同时实现 `token_loss` 和 `log_token_weight`。前者给出损失，后者描述每个 token 的梯度权重，供可选的 Score Centering 使用。除了 GRPO 和 DAPO，还有三种实现可以对照着读。
+
+- [CISPO](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/trainer/losses/cispo.py) 给重要性权重设上限。
+- [IcePop](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/trainer/losses/icepop.py) 把指定区间外的权重置零。
+- [DPPO](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/trainer/losses/dppo.py) 还检查概率沿优势方向移动了多少。
+
+Score Centering 处理的是另一层偏差。裁剪后，即使给定前缀上的奖励与选哪个 token 无关，训练策略和采样策略的差别仍可能产生系统性的更新。启用该功能时，框架用候选分布估计并扣除这部分影响。全词表采样可以只取概率最高的 $k$ 个候选来近似，对其余 token 则[假设两端的相对分布相同](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/rl/trainer/losses/score_centering.py#L34-L44)，用两端剩余概率质量之比统一缩放。若本来就只在过滤后的集合里采样，则能拿到集合内所有概率。
+
+每个候选记录一个 32 位整数和一个 32 位浮点数。取 $k=32$ 时，每个回答 token 多传 `32 × 8 = 256` 字节，4096 个回答 token 对应 1 MiB。评估这项开销时，可以一起看 `score_centering/coefficient_l1/mean`，确认修正量究竟多大。
+
+给后端换新算子时，先用[损失单测](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/tests/rl/unit_tests/cpu/test_losses.py)检查不同优势下的梯度，保留上面的 0.8 反例验证候选集重放，再查[权重发布和数值对齐](/2026/12/29/torchtitan-21-titanrl-sync/)。同一套参数、输入前缀、温度和候选集合都对齐后，剩下的误差才值得沿着算子逐层找。

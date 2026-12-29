@@ -1,0 +1,103 @@
+---
+title: "TorchTitan 用 MXFP8 和 NVFP4 训练，哪些张量真的变小了"
+description: "从 Linear 的三次矩阵乘法拆开权重、激活与梯度精度。对照 FSDP 收集钩子、MoE 填充和 DeepSeek-V3 实验，算清量化省下的显存与时间。"
+pubDate: 2026-12-29 10:13:00
+categories: ["📝学习"]
+tags: ["TorchTitan", "训练系统", "性能优化"]
+series: torchtitan
+part: "显存与性能"
+order: 13
+draft: false
+---
+
+import TitanMap from '../../components/torchtitan/TitanMap.astro';
+import PerfLanes from '../../components/torchtitan/PerfLanes.astro';
+import PerfBars from '../../components/torchtitan/PerfBars.astro';
+
+把一层 Linear 换成微缩放 8 位浮点格式（MXFP8）后，矩阵乘法快了，All-Gather 传输的字节数却没变。再把反向要用的输入也改存 8 位，峰值显存反而升了。这两件事可以同时发生。判断量化的收益，要看数据在哪一步转换，以及原来的高精度副本还有谁在用。
+
+<TitanMap current={13} />
+
+以下例子取自 [TorchTitan 55ef5a1 的低精度训练实现](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/quantization/README.md)。TorchTitan 负责选择模块、接入自动求导和分布式训练，TorchAO 提供底层量化、布局转换和矩阵乘法内核。另一种格式 NVFP4 是 NVIDIA 的 4 位浮点格式。这里讨论训练时临时生成的计算数据，不能按推理模型的 4 位权重文件去估算训练显存。
+
+## 同一个 Linear 有三次不同方向的矩阵乘法
+
+设输入 X 形状为 `[M, K]`，权重 W 为 `[N, K]`。M 是本地 token 行数，K 是输入宽度，N 是输出宽度。前向得到 Y，反向传来同形状的梯度 G。忽略偏置，三次矩阵乘法分别是下面这样。
+
+| 阶段 | 计算 | 沿哪一维累加 | 需要保留或重新取得什么 |
+| --- | --- | --- | --- |
+| 前向 FPROP | `Y = X × Wᵀ` | K | 当前输入与权重 |
+| 输入梯度 DGRAD | `dX = G × W` | N | 另一方向的权重 |
+| 权重梯度 WGRAD | `dW = Gᵀ × X` | M | 原来的输入 |
+
+量化块内的一组数共享一个缩放因子。MXFP8 的激活通常沿相乘时要累加的维度每 32 个值分一组，数值用 E4M3（1 位符号、4 位指数、3 位尾数），缩放因子用 E8M0（8 位指数、没有尾数位）。前向沿 K 分块，同一个 token 内部就能算出缩放因子。计算 `dW` 时要沿 M 分块，原先逐行算出的缩放因子不能直接拿来逐列用。
+
+<PerfLanes label="同一份 X 怎样供应前向与权重梯度" columns={["前向算 Y","交给反向保留","反向算 dW"]}
+  lanes={[["默认存 BF16","逐行量化","+保留原 X","再逐列量化"],["选择存 MXFP8","逐行和逐列量化","+保留逐列数据和缩放因子","直接使用逐列数据"]]}
+  caption="绿色标出真正跨越前反向的输入。两条路径前向都用逐行数据，差别在于逐列量化放在什么时候。" />
+
+[稠密 MXFP8 权重](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/quantization/mxfp8/tensor.py#L33-L77) 用另一种做法。矩阵按 `32 × 32` 的方块缩放，转置后同一批元素仍在同一块里。前向和输入梯度可以共用一份量化数值 `qdata`，只把缩放因子按两个内核需要的顺序各排一次。注意这里是权重的方块，和激活的 32 个一组不同。
+
+## FSDP2 收齐权重以后才开始量化
+
+先看 [PrecisionConfig](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/config/configs.py#L99-L134) 的默认值。`dtype=float32` 管高精度参数等常驻状态，`param_dtype=bfloat16` 用于混合精度计算，`reduce_dtype=float32` 用于梯度归约。实际配方还可能改写这些值。启用 MXFP8 的稠密 Linear 后，又多了一层供乘法使用的临时格式。
+
+<PerfLanes label="默认混合精度下，稠密权重走过的四个位置" columns={["常驻分片","All-Gather","收集完成后","重新分片时"]}
+  lanes={[["通信与存储","FP32 主权重","传 BF16 分片","释放收齐的 BF16 临时量","继续保留主权重"],["MXFP8 计算数据","-尚未生成","-尚未生成","+生成数值和缩放因子","释放计算副本"]]}
+  caption="按行向下读。绿色显示量化发生在通信之后。只换矩阵乘法格式，这次 FSDP 收集仍要传同样多的 BF16 数据。" />
+
+[_ShardedFSDPTensor](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/quantization/_fsdp_tensor.py#L357-L470) 通过两处钩子接入 FSDP2。`fsdp_pre_all_gather` 把本地分片转成通信精度，必要时补齐到相同大小。`fsdp_post_all_gather` 先还原逻辑形状并去掉填充，再生成计算数据。倒过来做，补齐的行可能混进量化分块，甚至被分组算子当成多出来的专家。
+
+计算副本跟着 [FSDP2 的释放策略](/2026/12/29/torchtitan-09-fsdp-storage/) 走。前向结束后保留副本，反向可以复用。若前向后立即释放，反向又要做一次 BF16 收集和量化。调优时既要数通信次数，也要数转换内核执行了几遍。
+
+实验性的 [NVFP4 权重实现](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/quantization/nvfp4/tensor.py#L27-L76) 还分别保存前向和输入梯度两个方向的打包数据、各自的缩放因子以及最大绝对值。仅凭「4 位」推断峰值会比 MXFP8 再降一半，就忽略了两份数据和转换时短暂共存的高精度权重。
+
+## 哪些激活值得另存一份 MXFP8
+
+假设 `M = 8192`、`K = 4096`，原 BF16 输入占 64 MiB。逐列量化后的数值占 32 MiB，每 32 个值一个 1 字节缩放因子，另占 1 MiB。先忽略布局填充和临时开销。
+
+<PerfBars label="为反向同时保留的输入数据" unit="MiB"
+  rows={[["原始 BF16",64],["旧副本仍被注意力持有 · 64 + 33",97],["只有 Linear 需要，改存 MXFP8",33]]}
+  caption="两种量化路径用的是同一份大小估算。只有原 BF16 存储可以释放时，才能省下约 31 MiB。若前序算子仍持有原值，反而多出 33 MiB。" />
+
+这就是 [Llama 3 配方](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan_recipes/models/llama3.py#L30-L38) 单独指定 `attention.qkv_linear.wqkv` 和 `feed_forward.w2` 的原因。之所以没有把注意力输出投影 `wo` 加入这个列表，是因为当注意力内核为自己的反向保留输出时，`wo` 可以直接共用它。若使用完全重算，首次前向产生的逐列数据还可能马上被丢弃，等回放时再生成一次。
+
+下面示范如何把转换范围限定在两类投影上。运行前需有满足内核要求的模型、设备和 TorchAO 构建。
+
+```python
+from torchtitan.config.transform import apply_transforms, MXFP8LinearTransform
+
+targets = ["attention.qkv_linear.wqkv", "feed_forward.w2"]
+config = apply_transforms(config, [
+    MXFP8LinearTransform(
+        fqns=targets,
+        linears_saving_inputs_for_backward_in_mxfp8=targets,
+    ),
+])
+```
+
+两个列表碰巧相同，用途却不同。`fqns`（模块全限定名的匹配列表）决定转换哪些 Linear，空列表会选中所有候选 Linear。第二个列表决定其中哪些保存逐列 MXFP8 输入，空列表会让所有转换层默认保留 BF16。两者都按路径子串匹配。想只选第 1 层时，带上分隔点 `layers.1.`，避免匹配第 10 层。
+
+## 换到专家模型，先算本地形状和填充
+
+[量化 Transform](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/config/transform/quantization.py#L150-L281) 对这些实现要求 SM100（Blackwell）或更新的 CUDA 架构。即使设备通过，仍要验证 TorchAO 的具体内核是否可用，以及切分后送进内核的形状。
+
+- MXFP8 稠密权重的两个本地矩阵维度都需被 32 整除。融合 QKV 还会检查 `head_dim`，防止缩放块跨过不同投影的边界。
+- [NVFP4Linear](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/quantization/nvfp4/linear.py#L182-L196) 检查展平后的行数和本地输入、输出宽度都能被 128 整除。比如全局输出宽度 4,352，做 4 路均分后是 1,088，已经不满足要求。
+- MoE 的 `MXFP8GroupedLinearTransform` 还要调整 token 分发器。默认 `pad_multiple=32`，用 CuTeDSL（编写 GPU 内核的专用语言）实现的 SM100 量化内核要求对齐到 128。若某专家只收到 129 行，按 128 对齐就要放进 256 行的缓冲区。该组有效行只占约 50.4%，稀疏路由下这项开销可能抵消算子收益。
+
+[DeepSeek-V3 混合配方](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan_recipes/models/deepseek_v3.py#L201-L232) 因而分开选择前馈层、分组专家和注意力投影。还要检查 [Transform 关系表](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/config/transform/relations.py#L32-L62)。量化先于 LoRA，异步 TP 与稠密 MXFP8 或 NVFP4 的 Linear 改写互斥。开启低精度可能同时失去原配方的通信重叠能力。
+
+## 单步快了多少，达到同一损失又要多久
+
+上游 [DeepSeek-V3 671B 对照记录](https://github.com/pytorch/torchtitan/blob/55ef5a1ab578fbb33f9283ca95bdc0d12b2022a3/torchtitan/quantization/nvfp4/README.md#deepseek-v3-671b-mlperf-task-evidence) 来自较早的 `3c8add43` 实验版本。64 张 GB300、专家并行度（EP）为 32，从同一 BF16 断点开始，目标验证交叉熵为 3.60。下表是上游数据，三组各跑一个随机种子。
+
+| 方案 | 每卡 token/s | 达标步数 | 峰值预留显存 |
+| --- | ---: | ---: | ---: |
+| BF16 | 2,198 | 43 | 227.26 GiB |
+| 注意力使用 MXFP8 | 2,614 | 42 | 226.08 GiB |
+| 前馈用 NVFP4，注意力用 MXFP8 | 2,935 | 46 | 220.02 GiB |
+
+最后一组吞吐提高约 33.5%，达标却多花 3 步。按每步 token 数相同、忽略编译和验证开销来估算，训练用时之比约为 `(46 ÷ 43) × (2198 ÷ 2935) ≈ 0.80`。这是从表格反推的近似值，实际端到端时间需要计时日志。一次实验里相差一两步，也不足以证明哪种精度收敛更好。
+
+在自己的机器上复现，先固定输入、并行拓扑和重算策略。记录转换成功的层名、本地矩阵尺寸、真实 token 与填充行数，再看量化内核、矩阵乘法、通信各用了多久。最后把同一验证目标下的步数和总时间放在一起。这样才能判断下一步该换内核、少量化几层，还是改回 BF16。
